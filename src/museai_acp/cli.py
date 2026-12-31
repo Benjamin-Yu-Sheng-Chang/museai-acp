@@ -5,6 +5,7 @@ Subcommands:
     --mock              same, but against the offline mock upstream
     --selftest          run offline self-checks and print a structured report
     login               store a muse.ai cookie and verify the session
+    usage               show how much of the weekly limit is used
     cleanup             delete stale ACP scratch threads
     print-codeg-config  print a ready-to-paste Codeg custom agent JSON
 
@@ -342,6 +343,24 @@ def _project_root() -> Path | None:
     return None
 
 
+def cmd_usage(config: Config, *, as_json: bool) -> int:
+    from .usage import UsageError, read_usage
+
+    try:
+        usage = read_usage(config)
+    except UsageError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+    if as_json:
+        print(json.dumps(usage))
+        return 0
+    text = "no limit" if usage["used_percent"] is None else f"{usage['used_percent']}% used"
+    if usage["resets_at"]:
+        text += time.strftime(", resets %a %d %b %H:%M", time.localtime(usage["resets_at"]))
+    print(f"{usage['plan'] or 'muse.ai'}: {text}")
+    return 0
+
+
 def cmd_print_codeg_config(args: argparse.Namespace) -> int:
     spec = codeg_config(mock=args.mock, npx=args.npx)
     print(json.dumps(spec, indent=2))
@@ -446,6 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  museai-acp login           paste a muse.ai cookie and verify it\n"
             "  museai-acp whoami          check the stored login against muse.ai\n"
             "  museai-acp logout          delete the stored login\n"
+            "  museai-acp usage           show how much of the weekly limit is used\n"
             "  museai-acp cleanup         delete stale ACP scratch threads\n"
             "  museai-acp --selftest      run offline self-checks\n"
             "  museai-acp print-codeg-config   print a Codeg custom agent JSON\n"
@@ -454,9 +474,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("command", nargs="?",
                         choices=["serve", "login", "logout", "whoami",
-                                 "print-codeg-config", "selftest", "cleanup"],
+                                 "print-codeg-config", "selftest", "cleanup", "usage"],
                         help="optional subcommand (default: serve)")
     parser.add_argument("--all", action="store_true", help="cleanup: delete all scratch threads")
+    parser.add_argument("--json", action="store_true", help="usage: print JSON")
     parser.add_argument("--dry-run", action="store_true", help="cleanup: list without deleting")
     parser.add_argument("--min-age", type=float, default=600.0,
                         help="cleanup: minimum thread age in seconds (default: 600)")
@@ -491,6 +512,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_selftest(config)
     if args.command == "cleanup":
         return cmd_cleanup(config, delete_all=args.all, dry_run=args.dry_run, min_age=args.min_age)
+    if args.command == "usage":
+        return cmd_usage(config, as_json=args.json)
     if args.command == "login":
         return cmd_login(config, force=args.force)
     if args.command == "whoami":

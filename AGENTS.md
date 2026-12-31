@@ -28,6 +28,8 @@ Fork of https://github.com/ana52070/museai-acp.
 - Chats are logged to `~/.museai_acp/projects/<folder>/<id>.jsonl` in Claude Code's
   format (`session_store.py`), appended as things happen so a killed pane loses nothing.
   Keep the format readable by Claude tools, and never delete or trim logs.
+- `usage.py` calls the server action behind muse.ai's settings page. It only reads. Its id
+  changes with muse.ai's releases, so it is looked up in the page's scripts, never hard-coded.
 - `prompts.py` must stay ASCII (a test checks this).
 
 ## Tests

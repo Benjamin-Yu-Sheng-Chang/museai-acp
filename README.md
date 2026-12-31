@@ -46,6 +46,11 @@ readable only by you, and are never deleted automatically. Images are logged as 
 To resume in dsh-tui, use `/resume`, or `dsh-tui --backend museai-acp --resume`. Muse gets
 a fresh thread with the recent part of the chat (about 20,000 characters), not all of it.
 
+## Usage
+
+`museai-acp usage` prints how much of the weekly limit is used and when it resets, as the
+settings page of muse.ai shows it (`--json` for programs). It sends no message to Muse.
+
 ## Environment variables
 
 | Variable | Default | Meaning |
