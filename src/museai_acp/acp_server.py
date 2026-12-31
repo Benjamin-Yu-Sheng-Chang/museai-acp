@@ -44,6 +44,7 @@ from .compaction import (
     truncate_tool_result,
 )
 from .config import Config
+from .images import Image, ImageError, decode_block, prepare, take_rex_pastes
 from .parser import TextEvent, ToolCall, ToolCallParser, ToolParseError, parse_all
 from .prompts import (
     APPROVAL_ASK_DESCRIPTION,
@@ -253,7 +254,7 @@ class MuseAIAgent(Agent):
                     list=acp.schema.SessionListCapabilities() if self._store.enabled else None,
                 ),
                 prompt_capabilities=acp.schema.PromptCapabilities(
-                    image=False, audio=False, embedded_context=True
+                    image=True, audio=False, embedded_context=True
                 ),
             ),
             agent_info=acp.schema.Implementation(
@@ -542,7 +543,12 @@ class MuseAIAgent(Agent):
         if session is None:
             raise RequestError.invalid_params({"detail": f"unknown session {session_id}"})
 
-        text = _flatten_prompt(prompt)
+        try:
+            text, sources = _flatten_prompt(prompt)
+            images = tuple(await asyncio.to_thread(prepare, sources))
+        except ImageError as exc:
+            await self._chunk(session_id, f"Your message was not sent: {exc}.")
+            return acp.PromptResponse(stop_reason="end_turn")
         if not text.strip():
             return acp.PromptResponse(stop_reason="end_turn")
 
@@ -566,9 +572,9 @@ class MuseAIAgent(Agent):
                 session.title = text[:80]
             session.latest_user_request = text
             if session.mode == MODE_CLOUD:
-                await self._run_cloud_turn(session, text, cancel)
+                await self._run_cloud_turn(session, text, cancel, images)
             else:
-                await self._run_local_turn(session, text, cancel)
+                await self._run_local_turn(session, text, cancel, images)
             return acp.PromptResponse(stop_reason="end_turn")
 
         except (Cancelled, asyncio.CancelledError):
@@ -694,8 +700,8 @@ class MuseAIAgent(Agent):
         # 每个安全点只检查一次，新线程上的大消息不重复触发轮换。
         await self._compact(session, "automatic")
 
-    async def _run_cloud_turn(self, session: Session, text: str,
-                              cancel: asyncio.Event) -> None:
+    async def _run_cloud_turn(self, session: Session, text: str, cancel: asyncio.Event,
+                              images: tuple[Image, ...] = ()) -> None:
         """Pass the turn straight through to the muse.ai cloud agent.
 
         No parser here: in cloud mode local tool tags are not part of the
@@ -705,7 +711,7 @@ class MuseAIAgent(Agent):
         """
         await self._maybe_compact(session, text)
         reply, _calls, _plain = await self._send_upstream(
-            session, text, cancel, parse_tools=False
+            session, text, cancel, parse_tools=False, images=images
         )
         if not reply.strip():
             await self._chunk(session.session_id, "(muse.ai returned an empty reply)")
@@ -732,8 +738,8 @@ class MuseAIAgent(Agent):
             "if you need work done on this machine._\n"
         )
 
-    async def _run_local_turn(self, session: Session, text: str,
-                              cancel: asyncio.Event) -> None:
+    async def _run_local_turn(self, session: Session, text: str, cancel: asyncio.Event,
+                              images: tuple[Image, ...] = ()) -> None:
         """Send the message, run any bash calls, and repeat until there are none."""
         pending = text
         rounds = steps = 0
@@ -742,7 +748,8 @@ class MuseAIAgent(Agent):
                 raise Cancelled()
             await self._maybe_compact(session, pending)
             reply, calls, _plain = await self._send_upstream(
-                session, pending, cancel, parse_tools=True)
+                session, pending, cancel, parse_tools=True, images=images)
+            images = ()  # they belong to the first message only
             if cancel.is_set():
                 raise Cancelled()
             if not calls:
@@ -783,6 +790,7 @@ class MuseAIAgent(Agent):
     async def _send_upstream(self, session: Session, text: str,
                              cancel: asyncio.Event, *,
                              parse_tools: bool = False,
+                             images: tuple[Image, ...] = (),
                              ) -> tuple[str, list[ToolCall], str]:
         """Send one message and stream the reply into the client.
 
@@ -865,7 +873,8 @@ class MuseAIAgent(Agent):
                     if cancel.is_set():
                         raise Cancelled()
                     result = await self._upstream.send(
-                        session.thread_id, prompt_text, on_chunk=on_chunk, cancel=cancel
+                        session.thread_id, prompt_text, on_chunk=on_chunk, cancel=cancel,
+                        **({"images": images} if images else {}),
                     )
                     break
                 except UpstreamError as exc:
@@ -1172,7 +1181,8 @@ class MuseAIAgent(Agent):
     async def _maybe_slash(self, session: Session, text: str) -> bool | None:
         """Handle a slash command. Returns True when it was handled."""
         stripped = text.strip()
-        if not stripped.startswith("/"):
+        # A path such as /var/... is a message, not a command.
+        if not re.match(r"/[A-Za-z][\w-]*(?:\s|$)", stripped):
             return None
 
         parts = stripped.split(None, 1)
@@ -1336,15 +1346,19 @@ def _short_time() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _flatten_prompt(prompt: list) -> str:
-    """Text the user wrote or attached. Links are named, never opened."""
+def _flatten_prompt(prompt: list) -> tuple[str, list[bytes]]:
+    """Text and images the user wrote or attached. Links are named, never opened."""
+    images: list[bytes] = []
     if isinstance(prompt, str):
-        return prompt
+        return take_rex_pastes(prompt, images), images
     chunks = []
     for block in prompt or []:
         kind = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
         if kind == "text":
-            chunks.append(_field(block, "text"))
+            chunks.append(take_rex_pastes(_field(block, "text"), images))
+        elif kind == "image":
+            images.append(decode_block(_field(block, "data")))
+            chunks.append(f"[image {len(images)}]")
         elif kind == "resource":
             resource = _field(block, "resource")
             text, name = _field(resource, "text"), _uri_name(_field(resource, "uri"))
@@ -1357,7 +1371,7 @@ def _flatten_prompt(prompt: list) -> str:
             chunks.append(f"[file mentioned, contents not shared: {_uri_name(name)}]")
         else:
             chunks.append(f"[{kind} attachment not supported by this adapter]")
-    return "\n\n".join(chunks)
+    return "\n\n".join(chunks), images
 
 
 def _field(value, name: str):

@@ -18,6 +18,8 @@ Fork of https://github.com/ana52070/museai-acp.
   Do not add tools, auto-approved commands or an "always allow" option.
 - Never send the folder path, file listings, project instruction files or the contents
   of linked files to muse.ai. `tests/test_bash_only.py` checks this.
+- `images.py` may open only image blocks from the client and Rex's own
+  `rex-clipboard-<uuid>` paste files. Do not widen it to other paths.
 - Every upstream message spends the user's muse.ai quota. Do not add hidden turns
   (nudges, completion probes).
 - An idle warm pool refills once, then waits for the next session.

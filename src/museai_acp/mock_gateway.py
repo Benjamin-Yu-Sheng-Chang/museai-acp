@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import Config
+from .images import Image
 from .transport import Cancelled, ReplyChunk, SendResult, TransportStatus
 
 log = logging.getLogger("museai_acp.mock")
@@ -123,14 +124,15 @@ class MockUpstream:
 
     async def send(self, thread_id: str, text: str,
                    on_chunk: Callable[[ReplyChunk], None] | None = None,
-                   cancel: asyncio.Event | None = None) -> SendResult:
+                   cancel: asyncio.Event | None = None,
+                   images: tuple[Image, ...] = ()) -> SendResult:
         thread = self._threads.get(thread_id)
         if thread is None:
             raise Cancelled(f"mock thread {thread_id} does not exist")
         thread.turns += 1
         thread.updated_at = time.time()
 
-        reply = self._next_reply(thread, text)
+        reply = f"Received {len(images)} image(s)." if images else self._next_reply(thread, text)
         await self._emit(reply, on_chunk=on_chunk, cancel=cancel)
         return SendResult(text=reply, thread_id=thread_id)
 

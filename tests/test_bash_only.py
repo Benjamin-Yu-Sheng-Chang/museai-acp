@@ -118,11 +118,12 @@ async def test_nothing_about_the_folder_is_sent(agent_setup, tmp_path):  # noqa:
 def test_links_are_named_but_never_opened(tmp_path):
     secret = tmp_path / "notes.txt"
     secret.write_text("SECRET")
-    text = _flatten_prompt([
+    text, images = _flatten_prompt([
         {"type": "text", "text": "see"},
         {"type": "resource_link", "uri": secret.as_uri(), "name": str(secret)},
         {"type": "resource", "resource": {"uri": secret.as_uri(), "text": "pasted"}},
     ])
+    assert images == []
     assert "SECRET" not in text and str(tmp_path) not in text
     assert "notes.txt" in text and "pasted" in text
 

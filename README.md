@@ -16,7 +16,9 @@ Then point your ACP client at the `museai-acp` command.
 
 ## What Muse can see
 
-- What you type, and text you attach.
+- What you type, and text or images you attach.
+- Images pasted in Rex: its `rex-clipboard-...png` path is replaced by the picture.
+  Other file paths are not opened. Large images are shrunk first (macOS only).
 - The output of a bash command, after you approve it.
 - Not sent: your folder path, file listings, `AGENTS.md` / `CLAUDE.md`, or the
   contents of linked files. MCP servers offered by the client are ignored.

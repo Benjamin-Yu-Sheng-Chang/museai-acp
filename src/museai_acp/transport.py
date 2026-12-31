@@ -30,6 +30,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from . import proxy
 from .config import Config
+from .images import Image, open_chat_stream
 
 log = logging.getLogger("museai_acp.transport")
 
@@ -98,6 +99,7 @@ class _PendingSend:
 
     text: str
     baseline: int
+    images: tuple[Image, ...] = ()
     emitted_text: str = ""
     last_text: str = ""
     saw_any: bool = False
@@ -138,7 +140,8 @@ class Upstream(Protocol):
 
     async def send(self, thread_id: str, text: str,
                    on_chunk: Callable[[ReplyChunk], None] | None = None,
-                   cancel: asyncio.Event | None = None) -> SendResult:
+                   cancel: asyncio.Event | None = None,
+                   images: tuple[Image, ...] = ()) -> SendResult:
         """Send a message and drive the reply, streaming chunks as they appear."""
 
     async def close_thread(self, thread_id: str) -> bool:
@@ -359,12 +362,13 @@ class MuseCliTransport:
 
     async def send(self, thread_id: str, text: str,
                    on_chunk: Callable[[ReplyChunk], None] | None = None,
-                   cancel: asyncio.Event | None = None) -> SendResult:
+                   cancel: asyncio.Event | None = None,
+                   images: tuple[Image, ...] = ()) -> SendResult:
         if cancel is not None and cancel.is_set():
             self._pending_sends.pop(thread_id, None)
             raise Cancelled()
         pending = self._pending_sends.get(thread_id)
-        if pending is not None and pending.text != text:
+        if pending is not None and (pending.text, pending.images) != (text, images):
             # 新用户消息不继承上一次已经耗尽重试的回复流。
             self._pending_sends.pop(thread_id, None)
             pending = None
@@ -377,10 +381,10 @@ class MuseCliTransport:
                 if cancel is not None and cancel.is_set():
                     raise Cancelled()
                 await self._rpc(
-                    lambda gateway: self._dispatch_blocking(gateway, thread_id, text),
+                    lambda gateway: self._dispatch_blocking(gateway, thread_id, text, images),
                     allow_reconnect=False,
                 )
-                pending = _PendingSend(text=text, baseline=baseline)
+                pending = _PendingSend(text=text, baseline=baseline, images=images)
                 self._pending_sends[thread_id] = pending
             result = await self._poll_reply(
                 self._gateway, thread_id, pending.baseline, on_chunk=on_chunk,
@@ -404,7 +408,8 @@ class MuseCliTransport:
         events = history.get("chat_events") or []
         return max((event.get("seq") or 0 for event in events), default=0)
 
-    def _dispatch_blocking(self, gateway: Any, thread_id: str, text: str) -> None:
+    def _dispatch_blocking(self, gateway: Any, thread_id: str, text: str,
+                           images: tuple[Image, ...] = ()) -> None:
         """Kick off the turn.
 
         We mirror `muse-cli send`: open the chat.stream subscription (that is
@@ -417,12 +422,15 @@ class MuseCliTransport:
         try:
             cfg = muse_cli_cli.load_config()
             params = {
-                "items": [{"type": "text", "text": text}],
+                "items": [{"type": "text", "text": text}, *(image.item() for image in images)],
                 "node_id": cfg.get("node_id") or "museai-acp",
                 "capabilities": {},
                 "session_id": thread_id,
             }
-            gateway._open("chat.stream", body=params)
+            if images:
+                open_chat_stream(gateway, params)
+            else:
+                gateway._open("chat.stream", body=params)
         except Exception as exc:
             raise _translate_exception(exc) from exc
 
