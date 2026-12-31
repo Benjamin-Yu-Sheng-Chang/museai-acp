@@ -14,6 +14,21 @@ from __future__ import annotations
 
 import json
 
+# Shared by both modes: the client is a terminal and renders text only.
+PLAIN_TEXT_RULES = """
+## Output format: plain text only
+
+- The user reads your replies in a text-only terminal. It cannot show widgets,
+  cards, buttons, carousels, forms or any other interactive UI.
+- NEVER create or reference a Hatch widget, and never output a marker such as
+  `[[hatch_widget:...]]`. The user would not see its content.
+- Put everything you would have shown in a widget directly into the reply as
+  text: options as a short numbered list, results as one item per line with the
+  key facts, and links as full URLs.
+- Prefer plain sentences and simple lists. Avoid headings, tables, HTML and
+  decorative formatting unless the user asks. Use code fences only for code.
+"""
+
 LOCAL_CODING_PROMPT = """\
 You are the reasoning engine behind `museai-acp`, an ACP (Agent Client Protocol)
 adapter. Your replies are shown inside Codeg or Zed, in a terminal-adjacent
@@ -185,7 +200,7 @@ ask the user directly and wait for their answer.
   every deliverable. If anything is still missing, say so explicitly and list
   it. Do not declare the whole task complete merely because the existing tests
   pass.
-"""
+""" + PLAIN_TEXT_RULES
 
 LOCAL_CODING_MODE_DESCRIPTION = (
     "Runs local tools inside the workspace: list/search/read/edit files and run shell "
@@ -210,9 +225,8 @@ and video generation, and anything else you already have.
 - When you produce files (images, documents, exports), name them clearly and
   include their download link so the user can fetch them.
 
-Answer in the user's language. Be concise, and structure longer answers with
-short headings or lists.
-"""
+Answer in the user's language. Be concise.
+""" + PLAIN_TEXT_RULES
 
 CLOUD_MUSE_MODE_DESCRIPTION = (
     "Pass-through to your native muse.ai personal agent: cloud browsing, Muse "

@@ -952,7 +952,7 @@ async def test_auto_nudge_skips_mock(agent_setup):
 )
 async def test_auto_nudge_ignores_non_intentional_replies(agent_setup, reply, expect_empty):
     agent, session, upstream, client = agent_setup
-    expects_probe = bool(reply.strip()) and "？" not in reply
+    expects_probe = reply.startswith("先查看")
     _install_scripted_upstream(upstream, [reply, "DONE"] if expects_probe else [reply])
 
     await agent.prompt(session.session_id, [{"type": "text", "text": "go"}])
@@ -1315,7 +1315,7 @@ async def test_auto_nudge_observed_early_stop_executes_real_tool(
 )
 async def test_auto_nudge_round2_guards_do_not_send_retry(agent_setup, reply):
     agent, session, upstream, client = agent_setup
-    expects_probe = not reply.endswith("？")
+    expects_probe = "next I will" in reply or "接下来" in reply or reply.endswith(":")
     _install_scripted_upstream(upstream, [reply, "DONE"] if expects_probe else [reply])
 
     await agent.prompt(
@@ -3078,14 +3078,13 @@ async def test_no_plan_complete_answer_after_read_ends_turn(agent_setup, tmp_pat
 @pytest.mark.asyncio
 async def test_old_plan_does_not_continue_unrelated_plain_question(agent_setup):
     agent, session, upstream, client = agent_setup
-    _install_scripted_upstream(upstream, [_plan(), "请选择继续？", "二加二等于四。", "DONE"])
+    _install_scripted_upstream(upstream, [_plan(), "请选择继续？", "二加二等于四。"])
     await agent.prompt(session.session_id, [{"type": "text", "text": "开始任务"}])
     assert len(upstream.sent) == 2
     assert session.plan == [{"text": "验证修改", "status": "pending"}]
     response = await agent.prompt(session.session_id, [{"type": "text", "text": "二加二等于几"}])
     assert response.stop_reason == "end_turn"
-    assert len(upstream.sent) == 4 and session.tool_rounds == session.tool_executions == 0
-    assert "[HARNESS CHECK]" in upstream.sent[3]
+    assert len(upstream.sent) == 3 and session.tool_rounds == session.tool_executions == 0
     assert "二加二等于四。" in _agent_text(client)
     assert "DONE" not in _agent_text(client)
     assert "stopped without a complete answer" not in _agent_text(client)
@@ -3262,7 +3261,7 @@ async def test_completion_probe_boundary_conditions(agent_setup):
     session.history.clear()
     session.transcript.clear()
     before_chars = session.thread_chars
-    _install_scripted_upstream(upstream, ["结果是 42。", "DONE"])
+    _install_scripted_upstream(upstream, ["好的,结果是 42。", "DONE"])
     await agent.prompt(session.session_id, [{"type": "text", "text": "问题"}])
     assert len(upstream.sent) == 2
     assert len(session.history) == 2
@@ -3270,7 +3269,7 @@ async def test_completion_probe_boundary_conditions(agent_setup):
     assert all("DONE" not in item["text"] for item in session.transcript)
     assert all("HARNESS CHECK" not in item["text"] for item in session.transcript)
     assert "DONE" not in _agent_text(client)
-    assert session.thread_chars > before_chars + len(upstream.sent[0]) + len("结果是 42。")
+    assert session.thread_chars > before_chars + len(upstream.sent[0]) + len("好的,结果是 42。")
 
 
 def test_completion_probe_e2e_short_intention_recovers_to_tool(tmp_path):
@@ -3321,7 +3320,7 @@ def test_completion_probe_e2e_short_intention_recovers_to_tool(tmp_path):
     assert all("[HARNESS CHECK]" not in entry["text"] for entry in stored["transcript"])
 
 
-def test_completion_probe_e2e_plain_qa_ends_cleanly_on_done(tmp_path):
+def test_completion_probe_e2e_acknowledged_qa_ends_cleanly_on_done(tmp_path):
     trace = tmp_path / "probe-qa-trace.jsonl"
     fixture = Path(__file__).parent / "fixtures" / "long_task_agent.py"
     client = AcpClient(
@@ -3329,7 +3328,7 @@ def test_completion_probe_e2e_plain_qa_ends_cleanly_on_done(tmp_path):
         cwd=tmp_path,
         env={
             "LONG_TASK_TRACE": str(trace),
-            "LONG_TASK_REPLIES": json.dumps(["二加二等于四。", "`Done`."]),
+            "LONG_TASK_REPLIES": json.dumps(["好的,二加二等于四。", "`Done`."]),
             "MUSEAI_WARM_POOL_SIZE": "0",
         },
     )
@@ -3360,7 +3359,7 @@ def test_completion_probe_e2e_enforces_limit(tmp_path):
         cwd=tmp_path,
         env={
             "LONG_TASK_TRACE": str(trace),
-            "LONG_TASK_REPLIES": json.dumps(["第一段说明。", "第二段补充。", "第三段补充。"]),
+            "LONG_TASK_REPLIES": json.dumps(["好的,第一段说明。", "好的,第二段补充。", "好的,第三段补充。"]),
             "MUSEAI_WARM_POOL_SIZE": "0",
         },
     )

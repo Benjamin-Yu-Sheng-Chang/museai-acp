@@ -190,7 +190,7 @@ Background shells: up to 8 per session, 1 MiB ring buffer each, all terminated w
 - **Explicit completion.** While a plan has unfinished items and the request has made progress, a
   tool-less reply does not end the turn — the adapter asks the agent to continue (up to 3 idle nudges).
   `task_done` ends the turn with a summary and an honest list of anything left.
-- **Short-reply check.** A short reply with no tool call and no question gets a hidden confirmation probe:
+- **Short-reply check.** A short reply that follows tool use, promises work ("I'll do that"), or ends at a colon gets a hidden confirmation probe (plain answers do not):
   the agent either answers `DONE` (silently ends the turn) or emits the tool call it meant to make.
 - **Budgets.** 200 tool batches and 600 tool calls per request, 12 calls per batch, with a progress
   checkpoint every 20 batches and a compact protocol refresh every 8.
@@ -359,7 +359,7 @@ Every setting is an environment variable, so it can be set in the client's `env`
 | Variable | Default | Meaning |
 | :--- | :--- | :--- |
 | `MUSEAI_WARM_POOL_SIZE` | `1` | Warm threads to keep (0 disables, max 2). |
-| `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | Idle time before a warm thread is retired. |
+| `MUSEAI_WARM_POOL_IDLE_TTL_SEC` | `600` | Idle time before a warm thread is retired. While idle it is refilled once, then not again until the next session. |
 | `MUSEAI_WARM_POOL_READY_TIMEOUT_SEC` | `90` | How long a warm-up may take. |
 | `MUSEAI_MIN_INTERVAL_MS` | `800` | Minimum gap between upstream requests. |
 | `MUSEAI_REPLY_TIMEOUT_SEC` | `240` | Longest wait for a completed reply. |

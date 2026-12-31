@@ -101,6 +101,7 @@ class SessionStore:
         temporary = None
         try:
             path = self._path(record["session_id"])
+            is_new = not path.exists()
             data = {**record, "version": 1,
                     "transcript": trim_transcript(record.get("transcript", []))}
             self.directory.mkdir(parents=True, exist_ok=True)
@@ -111,7 +112,9 @@ class SessionStore:
                 output.flush()
                 os.fsync(output.fileno())
             os.replace(temporary, path)
-            self.prune()
+            if is_new:
+                # Pruning parses every stored session; only a new file can exceed the limit.
+                self.prune()
         except (OSError, ValueError, TypeError) as exc:
             log.warning("cannot save session: %s", exc)
         finally:

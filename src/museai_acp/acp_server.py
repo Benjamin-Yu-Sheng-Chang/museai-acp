@@ -88,6 +88,7 @@ from .thread_pool import WarmThreadPool
 from .tools import TOOL_NAMES, ToolResult, dispatch_tool
 from .transport import AuthRequired, Cancelled, ReplyChunk, Upstream, UpstreamError
 from .web import inspect_url, normalize_host, private_address_reason, web_fetch
+from .widgets import WIDGET_ONLY_NOTE, WidgetFilter, strip_widgets
 
 log = logging.getLogger("museai_acp.server")
 
@@ -942,6 +943,8 @@ class MuseAIAgent(Agent):
                         if (
                             self._upstream.name != "mock"
                             and 0 < compact_reply_len <= 600
+                            # Each probe is a full extra muse.ai turn: skip it for plain Q&A.
+                            and (session.tool_rounds > 0 or _promises_action(reply))
                             and completion_probes < self._config.completion_probe_limit
                             and has_budget
                         ):
@@ -1096,10 +1099,17 @@ class MuseAIAgent(Agent):
 
             drain_task = asyncio.create_task(_drain_chunks())
 
-        def emit_text(piece: str) -> None:
+        widgets = WidgetFilter()
+
+        def show(piece: str) -> None:
+            if not piece:
+                return
             plain.append(piece)
             if chunk_queue is not None:
                 chunk_queue.put_nowait(piece)
+
+        def emit_text(piece: str) -> None:
+            show(widgets.feed(piece))
 
         def emit_events(events) -> None:
             for event in events:
@@ -1186,6 +1196,11 @@ class MuseAIAgent(Agent):
                     ])
             elif getattr(result, "rewritten", False) and not streamed_any:
                 emit_text(result.text)
+            show(widgets.flush())
+            reply = strip_widgets(result.text)
+            if reply != result.text and not reply.strip() and not calls:
+                reply = WIDGET_ONLY_NOTE
+                show(reply)
         finally:
             if chunk_queue is not None and drain_task is not None:
                 chunk_queue.put_nowait(None)
@@ -1193,9 +1208,9 @@ class MuseAIAgent(Agent):
 
         if record_history:
             session.history.append({"role": "user", "content": text})
-            session.history.append({"role": "assistant", "content": result.text})
+            session.history.append({"role": "assistant", "content": reply})
             del session.history[:-HISTORY_LIMIT]
-        return result.text, calls, "".join(plain)
+        return reply, calls, "".join(plain)
 
     def _with_system_context(self, session: Session, text: str) -> str:
         """首次注入完整规则，并在模式或审批策略变更后同步上游。"""
@@ -2125,6 +2140,22 @@ def _should_auto_nudge(reply: str) -> bool:
             and text.endswith((":", "：", "...", "…"))
         )
     )
+
+
+_PROMISE_RE = re.compile(
+    r"\b(?:i'll|i will|i'm (?:going to|about to|on it)|i am going to|let me|let's|on it"
+    r"|working on|will do|right away|one moment|just a moment|hang on|hold on"
+    r"|(?:sure|okay|ok|got it|understood|certainly|absolutely)(?=[\s,.!-]))"
+    r"|\b(?:first|next|now),? i\b"
+    r"|马上|稍等|接下来|这就|正在|准备|开始|让我|好的|明白|收到|我(?:会|将|来|先|要|去)|先(?:查|看|读|检)"
+    r"|[:：]\s*$",
+    re.IGNORECASE,
+)
+
+
+def _promises_action(reply: str) -> bool:
+    """True when a tool-free reply may announce work, or is cut off at a colon."""
+    return _PROMISE_RE.search(reply.replace("\u2019", "'")) is not None
 
 
 def _is_completion_probe_done(text: str) -> bool:

@@ -31,6 +31,10 @@ log = logging.getLogger("museai_acp.pool")
 # The throwaway message that forces muse.ai to spin up the thread's context.
 WARMUP_MESSAGE = "Reply with the single word: ready"
 
+# Each refill costs a real muse.ai message, so an idle adapter stops after this many
+# expired threads; the next acquire() starts refilling again.
+MAX_IDLE_REFILLS = 1
+
 
 @dataclass(slots=True)
 class PooledThread:
@@ -92,6 +96,7 @@ class WarmThreadPool:
         self._max_consecutive_failures = 5
         self._backoff_base_sec = 2.0
         self._backoff_max_sec = 60.0
+        self._idle_refills = 0
         self._reaper: asyncio.Task | None = None
         self._sweep: asyncio.Task | None = None
 
@@ -165,6 +170,7 @@ class WarmThreadPool:
         Never blocks on warming: an ACP session that arrives before the pool is
         ready creates its own thread and the pool refills in the background.
         """
+        self._idle_refills = 0
         while not self._closed:
             async with self._lock:
                 if not self._ready:
@@ -341,7 +347,11 @@ class WarmThreadPool:
                 await self._delete_owned(pooled.thread_id)
             if expired:
                 self._changed()
-                self._kick()
+                if self._idle_refills < MAX_IDLE_REFILLS:
+                    self._idle_refills += 1
+                    self._kick()
+                else:
+                    log.info("warm pool idle; not refilling until the next session")
 
     async def _sweep_at_start(self) -> None:
         try:
