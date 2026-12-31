@@ -37,6 +37,15 @@ Global package installs ask even in `auto`.
 
 Chat commands: `/mode`, `/status`, `/sessions`, `/compact`, `/clear`, `/clear-pool`, `/help`.
 
+## Saved chats
+
+Every chat is logged as it happens to `~/.museai_acp/projects/<folder>/<session-id>.jsonl`,
+in Claude Code's transcript format. Logs hold messages, commands and command output, are
+readable only by you, and are never deleted automatically. Images are logged as `[image N]`.
+
+To resume in dsh-tui, use `/resume`, or `dsh-tui --backend museai-acp --resume`. Muse gets
+a fresh thread with the recent part of the chat (about 20,000 characters), not all of it.
+
 ## Environment variables
 
 | Variable | Default | Meaning |
@@ -47,5 +56,6 @@ Chat commands: `/mode`, `/status`, `/sessions`, `/compact`, `/clear`, `/clear-po
 | `MUSEAI_SHELL_OUTPUT_LIMIT` | `8000` | Characters of output sent to Muse |
 | `MUSEAI_WARM_POOL_SIZE` | `1` | Spare chats kept ready (`0` disables) |
 | `MUSEAI_PERSIST_SESSIONS` | `1` | Save chats locally so they can be resumed |
+| `MUSEAI_STATE_DIR` | `~/.museai_acp` | Where chats are saved |
 
 `src/museai_acp/config.py` lists the rest.

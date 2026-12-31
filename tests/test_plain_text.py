@@ -1,11 +1,9 @@
 """Plain-text output, widget removal, and the cheaper pool / prune paths."""
 
-import time
 
 import pytest
 
 from museai_acp.prompts import PLAIN_TEXT_RULES, build_system_prompt
-from museai_acp.session_store import SessionStore
 from museai_acp.thread_pool import WarmThreadPool
 from museai_acp.widgets import WIDGET_ONLY_NOTE, WidgetFilter
 from test_acp_e2e import _agent_text, _install_scripted_upstream, agent_setup  # noqa: F401
@@ -57,17 +55,6 @@ async def test_plain_answer_costs_one_upstream_turn(agent_setup):  # noqa: F811
     assert len(upstream.sent) == 1
 
 
-
-
-def test_prune_only_runs_for_new_sessions(tmp_path, monkeypatch):
-    store = SessionStore(tmp_path)
-    prunes = []
-    monkeypatch.setattr(store, "prune", lambda: prunes.append(1))
-    now = time.time()
-    record = {"session_id": "s", "cwd": "/", "created_at": now, "updated_at": now}
-    for _ in range(3):
-        store.save(record)
-    assert len(prunes) == 1
 
 
 async def test_idle_pool_stops_rewarming_until_next_session(config):  # noqa: F811

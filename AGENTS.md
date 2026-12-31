@@ -25,6 +25,9 @@ Fork of https://github.com/ana52070/museai-acp.
 - Every upstream message spends the user's muse.ai quota. Do not add hidden turns
   (nudges, completion probes).
 - An idle warm pool refills once, then waits for the next session.
+- Chats are logged to `~/.museai_acp/projects/<folder>/<id>.jsonl` in Claude Code's
+  format (`session_store.py`), appended as things happen so a killed pane loses nothing.
+  Keep the format readable by Claude tools, and never delete or trim logs.
 - `prompts.py` must stay ASCII (a test checks this).
 
 ## Tests

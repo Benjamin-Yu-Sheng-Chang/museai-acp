@@ -10,6 +10,7 @@ from .tools import truncate_middle
 
 SUMMARY_LIMIT = 6000
 MIN_SUMMARY_CHARS = 200
+RESTORED_TAIL_CHARS = 20000
 MAX_COMPACTIONS_PER_TURN = 3
 
 log = logging.getLogger(__name__)
@@ -71,8 +72,21 @@ def restored_summary(summary: str, transcript: list, first_request: str,
                      latest_request: str, recent_calls: list[str]) -> str:
     """恢复时共用压缩回退逻辑，并补充最近可见对话。"""
     base = summary or fallback_summary(first_request, latest_request, recent_calls)
-    tail = "\n".join(f"{entry['role']}: {entry['text']}" for entry in transcript)
-    return truncate_middle(base, 6000) + "\n\nRecent conversation:\n" + truncate_middle(tail, 6000)
+    recent, room = [], RESTORED_TAIL_CHARS
+    for entry in reversed(transcript):
+        if entry["role"] == "call":
+            line = "tool call: " + json.dumps(entry["input"], ensure_ascii=False)
+        elif entry["role"] == "result":
+            line = "tool result: " + truncate_middle(entry["text"], 1000)
+        else:
+            line = f"{entry['role']}: {entry['text']}"
+        line = truncate_middle(line, 6000)
+        room -= len(line)
+        if room < 0:
+            break
+        recent.append(line)
+    return (truncate_middle(base, SUMMARY_LIMIT) + "\n\nRecent conversation:\n"
+            + "\n".join(reversed(recent)))
 
 
 def truncate_tool_result(text: str, limit: int) -> str:

@@ -65,7 +65,7 @@ from .prompts import (
     tool_result_message,
 )
 from .security import ApprovalMode, global_env_mutation_reason
-from .session_store import SessionStore, bounded_text, trim_transcript
+from .session_store import SessionStore, bounded_text, is_command
 from .thread_pool import WarmThreadPool
 from .tools import TOOL_NAME, ToolResult, run_bash, truncate_middle
 from .transport import AuthRequired, Cancelled, ReplyChunk, Upstream, UpstreamError
@@ -103,7 +103,6 @@ class Session:
     thread_id: str
     mode: str = MODE_LOCAL
     approval: ApprovalMode = ApprovalMode.ASK
-    created_at: float = 0.0
     warm: bool = False
     applied_mode: str | None = None
     applied_approval: ApprovalMode | None = None
@@ -116,11 +115,10 @@ class Session:
     latest_user_request: str = ""
     recent_calls: list[str] = field(default_factory=list)
     transcript: list[dict] = field(default_factory=list)
+    logged: int = 0  # transcript entries already in the session log
     turn_visible: str = ""
+    turn_logged: int = 0  # characters of turn_visible already in the transcript
     summary: str = ""
-    updated_at: float = 0.0
-    title: str = ""
-
 
     # per-turn state
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
@@ -131,12 +129,7 @@ class Session:
         self.busy = False
         self.turn_compactions = 0
         self.turn_visible = ""
-
-
-def _now() -> float:
-    import time
-
-    return time.time()
+        self.turn_logged = 0
 
 
 # --------------------------------------------------------------------------- #
@@ -158,7 +151,6 @@ class MuseAIAgent(Agent):
         self._closed = False
         self._background: set[asyncio.Task] = set()
         self._store = SessionStore(config.state_dir, enabled=config.persist_sessions)
-        self._store.prune()
 
     # -- plumbing -----------------------------------------------------------
 
@@ -188,7 +180,7 @@ class MuseAIAgent(Agent):
             return
         session = self._sessions.get(session_id)
         if session is not None and session.busy:
-            session.turn_visible = bounded_text(session.turn_visible + text, 8192)
+            session.turn_visible += text
         await self._update(
             session_id,
             acp.schema.AgentMessageChunk(
@@ -321,18 +313,16 @@ class MuseAIAgent(Agent):
 
         thread_id, warm = await self._acquire_thread()
 
-        session_id = f"sess-{uuid.uuid4().hex[:16]}"
+        session_id = str(uuid.uuid4())
         session = Session(
             session_id=session_id,
             cwd=resolved_cwd,
             thread_id=thread_id,
             mode=mode,
             approval=approval,
-            created_at=_now(),
             warm=warm,
         )
         await self._open_session(session, mcp_servers)
-        self._save_session(session)
         return acp.NewSessionResponse(
             session_id=session_id,
             modes=self._mode_state(mode),
@@ -366,17 +356,16 @@ class MuseAIAgent(Agent):
         )
 
     def _save_session(self, session: Session) -> None:
-        session.updated_at = _now()
-        self._store.save({
-            "session_id": session.session_id, "cwd": session.cwd,
-            "title": session.title, "created_at": session.created_at,
-            "updated_at": session.updated_at, "mode": session.mode,
-            "approval": session.approval.value,
-            "first_user_request": session.first_user_request,
-            "latest_user_request": session.latest_user_request,
-            "recent_calls": session.recent_calls, "summary": session.summary,
-            "transcript": session.transcript,
-        })
+        """Bring the session log up to date, including text already shown to the user."""
+        text = session.turn_visible[session.turn_logged:]
+        if text.strip():
+            session.transcript.append({"role": "assistant", "text": text.strip()})
+        session.turn_logged = len(session.turn_visible)
+        if self._store.append(
+            session.session_id, session.cwd, session.transcript[session.logged:],
+            {"mode": session.mode, "approval": session.approval.value, "summary": session.summary},
+        ):
+            session.logged = len(session.transcript)
 
     async def list_sessions(self, cwd: str | None = None, cursor: str | None = None,
                             **kwargs):
@@ -391,7 +380,7 @@ class MuseAIAgent(Agent):
         records = self._store.list(cwd)
         return acp.schema.ListSessionsResponse(
             sessions=[acp.schema.SessionInfo(
-                session_id=r["session_id"], cwd=r["cwd"], title=r.get("title") or None,
+                session_id=r["session_id"], cwd=r["cwd"], title=r["title"],
                 updated_at=datetime.fromtimestamp(r["updated_at"], UTC).isoformat(),
             ) for r in records[offset:offset + 50]],
             next_cursor=str(offset + 50) if offset + 50 < len(records) else None,
@@ -409,38 +398,38 @@ class MuseAIAgent(Agent):
             record = self._store.load(session_id)
             if record is None:
                 raise RequestError.invalid_params({"detail": f"unknown session {session_id}"})
-            if os.path.normcase(record["cwd"]) != os.path.normcase(resolved_cwd):
-                log.warning("session %s cwd changed: %s -> %s", session_id,
-                            record["cwd"], resolved_cwd)
             thread_id, warm = await self._acquire_thread()
             session = Session(
                 session_id=session_id, cwd=resolved_cwd, thread_id=thread_id, warm=warm,
-                mode=record.get("mode") if record.get("mode") in MODES else MODE_LOCAL,
-                approval=ApprovalMode.parse(record.get("approval", "ask")),
-                created_at=record["created_at"], updated_at=record["updated_at"],
-                title=record.get("title", ""),
-                first_user_request=record.get("first_user_request", ""),
-                latest_user_request=record.get("latest_user_request", ""),
-                recent_calls=record.get("recent_calls", []), summary=record.get("summary", ""),
-                transcript=record.get("transcript", []),
+                mode=record["mode"] if record["mode"] in MODES else MODE_LOCAL,
+                approval=ApprovalMode.parse(record["approval"] or "ask"),
+                summary=record["summary"], transcript=record["entries"],
+                logged=len(record["entries"]),
             )
+            # Only what followed the last /clear is context; the rest is history.
+            context = session.transcript
+            for index, entry in enumerate(context):
+                if entry["role"] == "user" and entry["text"].split()[:1] == ["/clear"]:
+                    context = session.transcript[index + 1:]
+            asked = [e["text"] for e in context if e["role"] == "user" and not is_command(e["text"])]
+            if asked:
+                session.first_user_request, session.latest_user_request = asked[0], asked[-1]
+            session.recent_calls = [_call_line(e["name"], e["input"])
+                                    for e in context if e["role"] == "call"][-8:]
             default_approval = ApprovalMode.parse(self._config.default_approval_mode)
             if session.approval is ApprovalMode.AUTO and default_approval is not ApprovalMode.AUTO:
                 session.approval = default_approval
                 approval_reset = True
-            session.context_handoff = handoff_message(restored_summary(
-                session.summary, session.transcript, session.first_user_request,
-                session.latest_user_request, session.recent_calls))
+            if asked:
+                session.context_handoff = handoff_message(restored_summary(
+                    session.summary, context, session.first_user_request,
+                    session.latest_user_request, session.recent_calls))
             await self._open_session(session, mcp_servers)
         else:
             session.cwd = resolved_cwd
             session.applied_mode = None
-        # 回放直接使用 update，避免重复加入 transcript。
         for entry in session.transcript:
-            chunk = (acp.schema.UserMessageChunk if entry["role"] == "user"
-                     else acp.schema.AgentMessageChunk)
-            await self._update(session_id, chunk(content=acp.schema.TextContentBlock(
-                type="text", text=entry["text"])))
+            await self._update(session_id, _replay_update(entry))
         if approval_reset:
             await self._chunk(session_id, "恢复会话时，审批模式已重置为配置默认值 "
                               f"`{session.approval.value}`。可在客户端审批设置中重新选择 `auto`。")
@@ -568,7 +557,8 @@ class MuseAIAgent(Agent):
         session.reset_turn()
         session.busy = True
         cancel = session.cancel
-        session.transcript.append({"role": "user", "text": bounded_text(text, 8192)})
+        session.transcript.append({"role": "user", "text": text})
+        self._save_session(session)
 
         try:
             slash = await self._maybe_slash(session, text)
@@ -577,7 +567,6 @@ class MuseAIAgent(Agent):
 
             if not session.first_user_request:
                 session.first_user_request = text
-                session.title = text[:80]
             session.latest_user_request = text
             if session.mode == MODE_CLOUD:
                 await self._run_cloud_turn(session, text, cancel, images)
@@ -610,9 +599,6 @@ class MuseAIAgent(Agent):
             return acp.PromptResponse(stop_reason="end_turn")
 
         finally:
-            if session.turn_visible:
-                session.transcript.append({"role": "assistant", "text": session.turn_visible})
-            session.transcript = trim_transcript(session.transcript)
             session.busy = False
             self._save_session(session)
 
@@ -941,11 +927,18 @@ class MuseAIAgent(Agent):
         """Run the parsed calls in order, each behind its own approval gate."""
         results: list[str] = []
         for call in calls:
-            session.recent_calls.append(
-                f"{call.name}: " + json.dumps(call.arguments, ensure_ascii=False)[:400]
-            )
+            session.recent_calls.append(_call_line(call.name, call.arguments))
             del session.recent_calls[:-8]
-            results.append(await self._execute_one(session, call))
+            self._save_session(session)  # the text before the call
+            call_id = f"toolu_{uuid.uuid4().hex[:24]}"
+            session.transcript.append(
+                {"role": "call", "id": call_id, "name": call.name, "input": call.arguments})
+            self._save_session(session)
+            result = await self._execute_one(session, call)
+            session.transcript.append({"role": "result", "id": call_id, "text": result,
+                                       "ok": not result.startswith("[ERROR]")})
+            self._save_session(session)
+            results.append(result)
             if session.cancel.is_set():
                 break
         return results
@@ -1189,8 +1182,7 @@ class MuseAIAgent(Agent):
     async def _maybe_slash(self, session: Session, text: str) -> bool | None:
         """Handle a slash command. Returns True when it was handled."""
         stripped = text.strip()
-        # A path such as /var/... is a message, not a command.
-        if not re.match(r"/[A-Za-z][\w-]*(?:\s|$)", stripped):
+        if not is_command(stripped):
             return None
 
         parts = stripped.split(None, 1)
@@ -1208,7 +1200,7 @@ class MuseAIAgent(Agent):
         if command == "sessions":
             records = self._store.list(session.cwd)[:10]
             lines = ["Recently saved sessions in this directory:"]
-            lines.extend(f"- {r['session_id']} | {r.get('title', '')} | "
+            lines.extend(f"- {r['session_id']} | {r['title']} | "
                          f"{datetime.fromtimestamp(r['updated_at'], UTC).isoformat()}"
                          for r in records)
             if not records:
@@ -1402,6 +1394,26 @@ def _describe_call(call: ToolCall) -> tuple[str, str]:
     command = " ".join(str(call.arguments.get("command") or "").split())
     preview = command if len(command) <= 60 else command[:57] + "..."
     return (f"bash: {preview}" if call.name == TOOL_NAME else call.name), "execute"
+
+
+def _call_line(name: str, arguments: dict) -> str:
+    return f"{name}: " + json.dumps(arguments, ensure_ascii=False)[:400]
+
+
+def _replay_update(entry: dict):
+    """The session/update that shows one logged entry again."""
+    role = entry["role"]
+    if role == "call":
+        title, kind = _describe_call(ToolCall(entry["name"], entry["input"], ""))
+        return acp.schema.ToolCallStart(
+            tool_call_id=entry["id"], title=title, name=entry["name"], kind=kind,
+            status="pending", raw_input=entry["input"])
+    if role == "result":
+        return acp.schema.ToolCallProgress(
+            tool_call_id=entry["id"], status="completed" if entry["ok"] else "failed",
+            content=_text_content(entry["text"]))
+    chunk = acp.schema.UserMessageChunk if role == "user" else acp.schema.AgentMessageChunk
+    return chunk(content=acp.schema.TextContentBlock(type="text", text=entry["text"]))
 
 
 def _text_content(text: str) -> list:

@@ -1,68 +1,99 @@
-"""会话存储的边界测试。"""
+"""The session log: Claude Code's JSONL layout, append-only, crash-safe."""
 import json
-import time
+import os
+import stat
+from pathlib import Path
 
 import pytest
 
-from museai_acp.session_store import SessionStore
+from museai_acp.session_store import SessionStore, is_command
+
+STATE = {"mode": "local_coding", "approval": "ask", "summary": ""}
+CHAT = [
+    {"role": "user", "text": "what day is it"},
+    {"role": "assistant", "text": "Checking."},
+    {"role": "call", "id": "toolu_1", "name": "bash", "input": {"command": "date"}},
+    {"role": "result", "id": "toolu_1", "text": "Thursday", "ok": True},
+    {"role": "assistant", "text": "Thursday \u4e2d"},
+]
 
 
-def record(sid="sess-test", **kwargs):
-    return {"session_id": sid, "cwd": "/repo", "created_at": time.time(), "updated_at": time.time(), **kwargs}
+def lines(store, sid="s1"):
+    return [json.loads(line) for line in store._find(sid).read_text(encoding="utf-8").splitlines()]
 
 
-def test_atomic_corruption_and_bounds(tmp_path):
+def test_claude_layout_and_round_trip(tmp_path):
     store = SessionStore(tmp_path)
-    store.save(record(transcript=[{"role": "user", "text": "中" * 9000}] * 65))
-    data = store.load("sess-test")
-    assert len(data["transcript"]) == 60
-    assert len(data["transcript"][0]["text"].encode()) <= 8192
-    assert not list(tmp_path.glob("*.tmp"))
-    (tmp_path / "bad.json").write_text("{", encoding="utf-8")
-    assert len(store.list()) == 1
-    assert store.load("bad") is None
-    assert store.load("../secret") is None
-    assert json.loads((tmp_path / "sess-test.json").read_text(encoding="utf-8"))["version"] == 1
+    assert store.append("s1", "/Users/me/my.app", CHAT[:2], STATE)
+    assert store.append("s1", "/Users/me/my.app", CHAT[2:], STATE)
+    path = tmp_path / "projects/-Users-me-my-app/s1.jsonl"
+    assert store._find("s1") == path
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(tmp_path.joinpath("projects").stat().st_mode) == 0o700
+    messages = [r for r in lines(store) if r["type"] != "museai-state"]
+    assert [r["type"] for r in messages] == ["user", "assistant", "assistant", "user", "assistant"]
+    assert [r["parentUuid"] for r in messages] == [None] + [r["uuid"] for r in messages[:-1]]
+    assert messages[2]["message"]["content"][0]["name"] == "Bash"
+    assert len(lines(store)) == len(messages) + 1  # the state is written once
+
+    fresh = SessionStore(tmp_path)
+    assert fresh.load("s1") == {**STATE, "entries": CHAT}
+    fresh.append("s1", "/elsewhere", [{"role": "user", "text": "more"}], {**STATE, "mode": "cloud_muse"})
+    added = lines(store)[-2:]
+    assert added[0]["parentUuid"] == messages[-1]["uuid"]
+    assert SessionStore(tmp_path).load("s1")["mode"] == "cloud_muse"
+    assert fresh._find("s1") == path
 
 
-def test_retention(tmp_path):
+def test_nothing_is_cut_or_expired(tmp_path):
     store = SessionStore(tmp_path)
-    store.save(record("old", updated_at=time.time() - 31 * 86400))
-    assert store.load("old") is None
-    for i in range(205):
-        (tmp_path / f"s{i}.json").write_text(json.dumps(record(f"s{i}", updated_at=time.time() + i)), encoding="utf-8")
-    store.prune()
-    assert len(store.list()) == 200
-    assert store.load("s0") is None
+    big = [{"role": "user", "text": "\u4e2d" * 9000}] * 65
+    store.append("s1", "/repo", big, STATE)
+    os.utime(store._find("s1"), (0, 0))
+    fresh = SessionStore(tmp_path)
+    assert len(fresh.list()) == 1 and fresh.load("s1")["entries"] == big
+
+
+def test_line_cut_off_by_a_crash(tmp_path):
+    store = SessionStore(tmp_path)
+    store.append("s1", "/repo", CHAT[:2], STATE)
+    with store._find("s1").open("a") as output:
+        output.write('{"type": "user", "mess')
+    fresh = SessionStore(tmp_path)
+    assert fresh.load("s1")["entries"] == CHAT[:2]
+    fresh.append("s1", "/repo", CHAT[4:], STATE)
+    assert SessionStore(tmp_path).load("s1")["entries"] == [*CHAT[:2], CHAT[4]]
+
+
+def test_list_filters_and_skips_empty(tmp_path):
+    store = SessionStore(tmp_path)
+    store.append("s1", "/repo", [{"role": "user", "text": "/status"}], STATE)
+    assert store.list() == []
+    store.append("s1", "/repo", [{"role": "user", "text": "/tmp/a\nis  what"}], STATE)
+    store.append("s2", "/other", CHAT, STATE)
+    assert [r["title"] for r in store.list("/repo")] == ["/tmp/a is what"]
+    assert {r["session_id"] for r in store.list()} == {"s1", "s2"}
+    assert store.load("../s1") is None and store.load("*") is None
 
 
 def test_disabled_and_failure(tmp_path):
-    store = SessionStore(tmp_path / "disabled", enabled=False)
-    store.save(record())
-    assert store.list() == [] and store.load("sess-test") is None
-    assert not (tmp_path / "disabled").exists()
+    store = SessionStore(tmp_path / "off", enabled=False)
+    assert store.append("s1", "/repo", CHAT, STATE)
+    assert store.list() == [] and store.load("s1") is None
+    assert not (tmp_path / "off").exists()
     blocked = tmp_path / "file"
     blocked.write_text("x")
-    SessionStore(blocked).save(record())
+    assert SessionStore(blocked).append("s1", "/repo", CHAT, STATE) is False
 
 
-def test_failed_replace_preserves_existing_record(tmp_path, monkeypatch):
+def test_lone_surrogate_is_saved(tmp_path):
     store = SessionStore(tmp_path)
-    store.save(record(title="original"))
-
-    def fail_replace(*args):
-        raise OSError("disk failure")
-
-    monkeypatch.setattr("museai_acp.session_store.os.replace", fail_replace)
-    store.save(record(title="new"))
-    assert store.load("sess-test")["title"] == "original"
-    assert not list(tmp_path.glob("*.tmp"))
+    assert store.append("s1", "/repo", [{"role": "user", "text": "a\ud800b"}], STATE)
+    assert store.load("s1")["entries"][0]["text"] == "a?b"
 
 
-@pytest.mark.parametrize("timestamp", [float("nan"), float("inf"), 10**30])
-def test_damaged_timestamp_skipped(tmp_path, timestamp):
-    (tmp_path / "sess-test.json").write_text(json.dumps(record(updated_at=timestamp)), encoding="utf-8")
-    assert SessionStore(tmp_path).list() == []
+def test_is_command():
+    assert is_command("/clear") and is_command(" /mode x") and not is_command("/var/x hi")
 
 
 def test_config_default_state_dir_respects_isolated_env(tmp_path, monkeypatch):
@@ -78,15 +109,11 @@ def test_config_default_state_dir_respects_isolated_env(tmp_path, monkeypatch):
         SessionStore(conftest._REAL_STATE_DIR)
 
     monkeypatch.delenv("MUSEAI_STATE_DIR", raising=False)
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
-    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
-    expected_base = tmp_path / ("localappdata" if conftest.os.name == "nt" else "xdg-state")
-    assert default_state_dir() == expected_base / "museai-acp/sessions"
+    assert default_state_dir() == Path.home() / ".museai_acp"
 
 
 def test_acp_subprocess_inherits_isolated_state_dir(tmp_path):
     import sys
-    from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from acp_harness import AcpClient, make_command
@@ -100,8 +127,10 @@ def test_acp_subprocess_inherits_isolated_state_dir(tmp_path):
         client.initialize()
         response = client.new_session(str(tmp_path))
         sid = response["result"]["sessionId"]
+        assert not (tmp_path / "state").exists()  # an unused session leaves no file
+        client.prompt(sid, "hello")
         client.request("session/close", {"sessionId": sid})
     finally:
         assert client.close() == 0
 
-    assert (tmp_path / "state" / f"{sid}.json").is_file()
+    assert list((tmp_path / "state/projects").glob(f"*/{sid}.jsonl"))

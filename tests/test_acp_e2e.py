@@ -100,7 +100,7 @@ def test_new_session_returns_modes_and_config_options(client_factory, workdir):
     assert "error" not in response, response
     result = response["result"]
 
-    assert result["sessionId"].startswith("sess-")
+    assert len(result["sessionId"]) == 36
 
     # Both modes must be offered, with local_coding selected by default.
     modes = result["modes"]

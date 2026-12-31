@@ -7,7 +7,7 @@ from acp import RequestError
 
 from museai_acp.acp_server import MuseAIAgent
 from museai_acp.config import load_config
-from museai_acp.transport import Cancelled, ReplyChunk, UpstreamError
+from museai_acp.transport import Cancelled, ReplyChunk, SendResult, UpstreamError
 from test_compaction import RecordingUpstream, ask, tool
 
 
@@ -45,10 +45,15 @@ async def test_resume_new_instance_replay_and_handoff(tmp_path):
         listing = await restored.list_sessions(str(tmp_path))
         assert listing.sessions[0].session_id == sid
         await restored.load_session(str(tmp_path), sid)
-        chunks = [(u.session_update, u.content.text) for u in updates if hasattr(u, "content")]
+        chunks = [(u.session_update, u.content.text) for u in updates
+                  if u.session_update.endswith("message_chunk")]
         assert ("user_message_chunk", "FIRST_REQUEST") in chunks
         assert ("user_message_chunk", "SECOND_REQUEST") in chunks
         assert any(role == "agent_message_chunk" for role, _ in chunks)
+        kinds = [u.session_update for u in updates]
+        assert kinds.index("tool_call") < kinds.index("tool_call_update")
+        done = next(u for u in updates if u.session_update == "tool_call_update")
+        assert done.status == "completed" and "RESUME_CMD" in done.content[0].content.text
         loaded = restored._sessions[sid]
         await restored.load_session(str(tmp_path), sid)
         assert fresh.created_count == 1
@@ -94,9 +99,9 @@ async def test_save_partial_visible_turn_on_failure(tmp_path, failure):
 
         upstream.send = fail
         await agent.prompt(sid, [{"type": "text", "text": "REQUEST"}])
-        record = agent._store.load(sid)
-        assert record["transcript"][0] == {"role": "user", "text": "REQUEST"}
-        assert "PARTIAL_VISIBLE" in record["transcript"][1]["text"]
+        entries = agent._store.load(sid)["entries"]
+        assert entries[0] == {"role": "user", "text": "REQUEST"}
+        assert "PARTIAL_VISIBLE" in entries[1]["text"]
     finally:
         await agent.aclose()
 
@@ -104,9 +109,9 @@ async def test_save_partial_visible_turn_on_failure(tmp_path, failure):
 async def test_list_filter_and_pagination(tmp_path):
     agent, _upstream, _ = await make_agent(tmp_path)
     try:
-        from test_session_store import record
+        from test_session_store import CHAT, STATE
         for i in range(52):
-            agent._store.save(record(f"sess-{i}", cwd=str(tmp_path), title=str(i)))
+            agent._store.append(f"sess-{i}", str(tmp_path), CHAT, STATE)
         first = await agent.list_sessions(str(tmp_path))
         assert len(first.sessions) == 50 and first.next_cursor == "50"
         second = await agent.list_sessions(str(tmp_path), first.next_cursor)
@@ -129,3 +134,44 @@ async def test_repeated_load_uses_requested_cwd_without_new_thread(tmp_path):
         assert upstream.created_count == 1
     finally:
         await agent.aclose()
+
+
+async def test_log_is_written_during_the_turn(tmp_path):
+    """Closing the pane mid-turn must not lose what already happened."""
+    agent, upstream, _ = await make_agent(tmp_path)
+    try:
+        sid = (await agent.new_session(str(tmp_path))).session_id
+        seen = []
+
+        async def send(thread_id, text, on_chunk=None, cancel=None):
+            seen.append([e["role"] for e in agent._store.load(sid)["entries"]])
+            reply = "Looking. " + tool("bash", command="echo hi") if len(seen) == 1 else "Done"
+            on_chunk(ReplyChunk(reply))
+            return SendResult(reply, thread_id)
+
+        upstream.send = send
+        await agent.prompt(sid, [{"type": "text", "text": "REQUEST"}])
+        assert seen == [["user"], ["user", "assistant", "call", "result"]]
+        assert [e["role"] for e in agent._store.load(sid)["entries"]][-1] == "assistant"
+    finally:
+        await agent.aclose()
+
+
+async def test_cleared_context_is_history_only(tmp_path):
+    agent, upstream, _ = await make_agent(tmp_path)
+    sid = (await agent.new_session(str(tmp_path))).session_id
+    upstream.replies = ["OLD_REPLY", "NEW_REPLY"]
+    session = agent._sessions[sid]
+    for text in ("OLD_TOPIC", "/clear", "NEW_TOPIC"):
+        await ask(agent, session, text)
+    await agent.aclose()
+    restored, fresh, updates = await make_agent(tmp_path)
+    try:
+        await restored.load_session(str(tmp_path), sid)
+        assert "OLD_TOPIC" in str(updates)
+        await ask(restored, restored._sessions[sid], "CONTINUE")
+        sent = fresh.messages[0][1]
+        assert "NEW_TOPIC" in sent and "NEW_REPLY" in sent
+        assert "OLD_TOPIC" not in sent and "OLD_REPLY" not in sent
+    finally:
+        await restored.aclose()

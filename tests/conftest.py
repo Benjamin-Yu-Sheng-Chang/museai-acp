@@ -8,15 +8,7 @@ import pytest
 
 from museai_acp.session_store import SessionStore
 
-_REAL_STATE_DIR = (
-    Path(
-        os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")
-        if os.name == "nt"
-        else os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")
-    ).expanduser()
-    / "museai-acp"
-    / "sessions"
-)
+_REAL_STATE_DIR = Path.home() / ".museai_acp"
 
 
 def _is_under_real_state_dir(directory: Path) -> bool:

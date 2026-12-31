@@ -1,22 +1,37 @@
-"""可恢复会话的原子 JSON 存储。"""
+"""Session logs: append-only JSONL in Claude Code's transcript format.
+
+``<root>/projects/<cwd with every non-alphanumeric as "-">/<session id>.jsonl``, one
+message per line, linked by ``uuid`` / ``parentUuid``. Tools that read Claude Code
+transcripts can read these. The only addition is a ``museai-state`` line (mode,
+approval, compaction summary), written when one of those changes.
+
+In memory a session is a list of entries: ``{"role": "user"|"assistant", "text"}``,
+``{"role": "call", "id", "name", "input"}`` and ``{"role": "result", "id", "text", "ok"}``.
+"""
 
 from __future__ import annotations
 
-import contextlib
+import hashlib
 import json
 import logging
 import os
 import re
-import tempfile
-import time
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import __version__
+
 log = logging.getLogger(__name__)
+
+_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_COMMAND_RE = re.compile(r"\s*/[A-Za-z][\w-]*(?:\s|$)")
+_STATE_TYPE = "museai-state"
+_STATE_KEYS = ("mode", "approval", "summary")
 
 
 def bounded_text(text: str, limit: int) -> str:
-    """按 UTF-8 字节裁剪，保留明确标记。"""
+    """Cut to ``limit`` UTF-8 bytes, with a visible marker."""
     raw = text.encode("utf-8")
     if len(raw) <= limit:
         return text
@@ -24,110 +39,178 @@ def bounded_text(text: str, limit: int) -> str:
     return raw[:max(0, limit - len(note))].decode("utf-8", errors="ignore") + note
 
 
+def is_command(text: str) -> bool:
+    """``/mode x`` is a command for the adapter; a path such as ``/var/x`` is not."""
+    return _COMMAND_RE.match(text) is not None
+
+
 def default_state_dir() -> Path:
     override = (os.environ.get("MUSEAI_STATE_DIR") or "").strip()
-    if override:
-        return Path(override).expanduser()
-    if os.name == "nt":
-        return Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local")) / "museai-acp/sessions"
-    return Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "museai-acp/sessions"
+    return Path(override).expanduser() if override else Path.home() / ".museai_acp"
 
 
-def trim_transcript(entries: list) -> list[dict]:
-    return [{"role": entry["role"], "text": bounded_text(entry["text"], 8192)}
-            for entry in entries if isinstance(entry, dict)
-            and entry.get("role") in {"user", "assistant"}
-            and isinstance(entry.get("text"), str)][-60:]
+def _folder_name(cwd: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+    if len(name) <= 200:
+        return name
+    return f"{name[:200]}-{hashlib.sha256(cwd.encode()).hexdigest()[:12]}"
+
+
+def _same_folder(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _records(path: Path):
+    """Valid JSON objects in a log. A line cut off by a crash is skipped."""
+    with path.open("rb") as source:
+        for line in source:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict):
+                yield record
+
+
+def _entries(record: dict) -> list[dict]:
+    role, message = record.get("type"), record.get("message")
+    if role not in ("user", "assistant") or not isinstance(message, dict):
+        return []
+    content = message.get("content")
+    if isinstance(content, str):
+        return [{"role": role, "text": content}]
+    found = []
+    for block in content if isinstance(content, list) else []:
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind == "text" and isinstance(block.get("text"), str):
+            found.append({"role": role, "text": block["text"]})
+        elif kind == "tool_use" and isinstance(block.get("input"), dict):
+            found.append({"role": "call", "id": str(block.get("id")),
+                          "name": str(block.get("name")).lower(), "input": block["input"]})
+        elif kind == "tool_result":
+            found.append({"role": "result", "id": str(block.get("tool_use_id")),
+                          "text": str(block.get("content") or ""), "ok": not block.get("is_error")})
+    return found
+
+
+def _message(entry: dict) -> tuple[str, dict]:
+    """(line type, API-style message) for one entry."""
+    role = entry["role"]
+    if role == "user":
+        return "user", {"role": "user", "content": entry["text"]}
+    if role == "result":
+        return "user", {"role": "user", "content": [{
+            "type": "tool_result", "tool_use_id": entry["id"], "content": entry["text"],
+            "is_error": not entry["ok"]}]}
+    block = ({"type": "text", "text": entry["text"]} if role == "assistant" else
+             {"type": "tool_use", "id": entry["id"], "name": entry["name"].capitalize(),
+              "input": entry["input"]})
+    return "assistant", {
+        "id": f"msg_{uuid.uuid4().hex}", "type": "message", "role": "assistant",
+        "model": "muse.ai", "content": [block],
+        "stop_reason": "end_turn" if role == "assistant" else "tool_use", "stop_sequence": None,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+    }
 
 
 class SessionStore:
     def __init__(self, directory: Path, *, enabled: bool = True):
         self.directory = Path(directory)
         self.enabled = enabled
+        self._last: dict[str, tuple[str | None, dict]] = {}  # id -> (last uuid, last state)
 
-    def _path(self, session_id: str) -> Path:
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session_id):
-            raise ValueError("invalid session id")
-        return self.directory / (session_id + ".json")
+    def _find(self, session_id: str) -> Path | None:
+        if not _ID_RE.fullmatch(session_id):
+            return None
+        return next((self.directory / "projects").glob(f"*/{session_id}.jsonl"), None)
 
     def load(self, session_id: str) -> dict | None:
+        """``{"entries", "mode", "approval", "summary"}``, or None."""
         if not self.enabled:
             return None
+        entries: list[dict] = []
+        state: dict = {}
+        last = None
         try:
-            path = self._path(session_id)
-            if path.stat().st_size > 2 * 1024 * 1024:
-                raise ValueError("session record too large")
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if (not isinstance(data, dict) or data.get("session_id") != session_id
-                    or data.get("version", 1) != 1 or not isinstance(data.get("cwd"), str)):
-                raise ValueError("invalid session record")
-            for key in ("created_at", "updated_at"):
-                if type(data.get(key)) not in (int, float):
-                    raise ValueError("invalid timestamp")
-                datetime.fromtimestamp(data[key], UTC)
-            for key in ("recent_calls", "transcript"):
-                if not isinstance(data.get(key, []), list):
-                    raise ValueError(f"invalid {key}")
-            for key in ("first_user_request", "latest_user_request", "summary"):
-                if not isinstance(data.get(key, ""), str):
-                    raise ValueError(f"invalid {key}")
-            if any(not isinstance(data.get(key, ""), str) for key in ("mode", "approval", "title")):
-                raise ValueError("invalid session metadata")
-            if any(not isinstance(i, str) for i in data.get("recent_calls", [])):
-                raise ValueError("invalid state entries")
-            data["transcript"] = trim_transcript(data.get("transcript", []))
-            return data
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            path = self._find(session_id)
+            if path is None:
+                return None
+            for record in _records(path):
+                if record.get("type") == _STATE_TYPE:
+                    state = {key: str(record.get(key) or "") for key in _STATE_KEYS}
+                    continue
+                found = _entries(record)
+                if found:
+                    entries += found
+                    last = record.get("uuid") or last
+        except OSError as exc:
             log.warning("cannot load session %s: %s", session_id, exc)
             return None
+        if not entries:
+            return None
+        self._last[session_id] = (last, state)
+        return {**dict.fromkeys(_STATE_KEYS, ""), **state, "entries": entries}
 
     def list(self, cwd: str | None = None) -> list[dict]:
-        if not self.enabled:
-            return []
+        """Sessions with at least one real message, newest first."""
+        found = []
+        for path in (self.directory / "projects").glob("*/*.jsonl") if self.enabled else ():
+            try:
+                folder = title = None
+                for record in _records(path):
+                    folder = folder or record.get("cwd")
+                    if folder and cwd is not None and not _same_folder(folder, cwd):
+                        break
+                    title = next((e["text"] for e in _entries(record)
+                                  if e["role"] == "user" and not is_command(e["text"])), None)
+                    if title:
+                        found.append({"session_id": path.stem, "cwd": folder or "",
+                                      "title": " ".join(title.split())[:80],
+                                      "updated_at": path.stat().st_mtime})
+                        break
+            except OSError as exc:
+                log.warning("cannot read session %s: %s", path.name, exc)
+        return sorted(found, key=lambda r: r["updated_at"], reverse=True)
+
+    def append(self, session_id: str, cwd: str, entries: list[dict], state: dict) -> bool:
+        """Add entries, and the state if it changed. False when nothing could be saved.
+
+        The file appears with the first entry, so unused sessions leave nothing behind.
+        """
+        parent, saved = self._last.get(session_id, (None, None))
+        if not self.enabled or (not entries and (saved is None or state == saved)):
+            return True
+        now = datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        lines = []
+        for entry in entries:
+            kind, message = _message(entry)
+            line = {"parentUuid": parent, "isSidechain": False, "userType": "external",
+                    "cwd": cwd, "sessionId": session_id, "version": __version__,
+                    "gitBranch": "", "type": kind, "message": message,
+                    "uuid": str(uuid.uuid4()), "timestamp": now}
+            parent = line["uuid"]
+            lines.append(line)
+        if state != saved:
+            lines.append({"type": _STATE_TYPE, "sessionId": session_id, "timestamp": now, **state})
+        # "replace": a lone surrogate from a broken paste must not lose the message.
+        data = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines).encode(
+            "utf-8", "replace")
         try:
-            paths = list(self.directory.glob("*.json"))
+            if not _ID_RE.fullmatch(session_id):
+                raise OSError("invalid session id")
+            path = self._find(session_id)
+            if path is None:
+                path = self.directory / "projects" / _folder_name(cwd) / f"{session_id}.jsonl"
+                for folder in (self.directory, path.parent.parent, path.parent):
+                    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with open(os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600), "r+b") as output:
+                if output.seek(0, os.SEEK_END):
+                    output.seek(-1, os.SEEK_END)
+                    if output.read(1) != b"\n":  # a line cut off by a crash
+                        data = b"\n" + data
+                output.write(data)
         except OSError as exc:
-            log.warning("cannot list sessions: %s", exc)
-            return []
-        records = [record for path in paths if (record := self.load(path.stem)) is not None]
-        if cwd is not None:
-            records = [r for r in records if os.path.normcase(os.path.realpath(r["cwd"]))
-                       == os.path.normcase(os.path.realpath(cwd))]
-        return sorted(records, key=lambda r: r["updated_at"], reverse=True)
-
-    def save(self, record: dict) -> None:
-        if not self.enabled:
-            return
-        temporary = None
-        try:
-            path = self._path(record["session_id"])
-            is_new = not path.exists()
-            data = {**record, "version": 1,
-                    "transcript": trim_transcript(record.get("transcript", []))}
-            self.directory.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".tmp",
-                                             dir=self.directory, delete=False) as output:
-                temporary = Path(output.name)
-                json.dump(data, output, ensure_ascii=False, allow_nan=False)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, path)
-            if is_new:
-                # Pruning parses every stored session; only a new file can exceed the limit.
-                self.prune()
-        except (OSError, ValueError, TypeError) as exc:
-            log.warning("cannot save session: %s", exc)
-        finally:
-            if temporary is not None:
-                with contextlib.suppress(OSError):
-                    temporary.unlink(missing_ok=True)
-
-    def prune(self) -> None:
-        for index, record in enumerate(self.list()):
-            if index >= 200 or record["updated_at"] < time.time() - 30 * 86400:
-                try:
-                    self._path(record["session_id"]).unlink(missing_ok=True)
-                except OSError as exc:
-                    log.warning("cannot prune session: %s", exc)
+            log.warning("cannot save session %s: %s", session_id, exc)
+            return False
+        self._last[session_id] = (parent, dict(state))
+        return True
