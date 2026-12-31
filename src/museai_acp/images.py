@@ -44,6 +44,13 @@ _REX_PASTE_RE = re.compile(
     r"\.(?:png|jpe?g|gif|webp)(?![\w/.-]*\w)"
 )
 
+_STAGED_RE = re.compile(r"\[Image #\d+\]")
+# What dsh-tui turns into an image block: a staged ``[Image #N]`` or an ``@`` image path.
+_REFERENCE_RE = re.compile(
+    r"\[Image #\d+\]|(?<!\S)@(?:\"[^\"\n]+|[^\s\"]+)\.(?:png|jpe?g|gif|webp)(?![\w.])",
+    re.IGNORECASE,
+)
+
 
 class ImageError(ValueError):
     """An attached image cannot be sent; the message is shown to the user."""
@@ -84,13 +91,43 @@ def decode_block(data: str) -> bytes:
         raise ImageError("an attached image could not be decoded") from exc
 
 
-def take_rex_pastes(text: str, sources: list[bytes]) -> str:
+def add_source(sources: list[bytes], data: bytes) -> int:
+    """1-based number of the picture; the same picture is only added once."""
+    if data not in sources:
+        sources.append(data)
+    return sources.index(data) + 1
+
+
+def match_mentions(text: str, blocks: list[bytes]) -> dict[str, bytes]:
+    """References the client already attached, mapped to the attached picture.
+
+    dsh-tui turns ``@<path>`` into an image block but leaves the path in the text, and
+    may resize the picture, so the bytes can differ from the file. Its blocks follow
+    the order of the references. Unless the counts agree, nothing is assumed.
+    """
+    references = list(dict.fromkeys(
+        (match.group(), 0 if match.group().startswith("[") else match.start())
+        for match in _REFERENCE_RE.finditer(text)
+    ))
+    if len(references) != len(blocks):
+        return {}
+    return {name.lstrip('@"'): data for (name, _), data in zip(references, blocks, strict=True)}
+
+
+def take_rex_pastes(text: str, sources: list[bytes],
+                    attached: dict[str, bytes] | None = None) -> str:
     """Replace pasted Rex clipboard paths with ``[image N]`` and collect their bytes."""
     def replace(match: re.Match[str]) -> str:
-        sources.append(_read_paste(match.group()))
-        return f"[image {len(sources)}]"
+        path = match.group()
+        data = (attached or {}).get(path)
+        return f"[image {add_source(sources, _read_paste(path) if data is None else data)}]"
 
-    return _REX_PASTE_RE.sub(replace, text)
+    # In one pass per kind, so our own "[image N]" is never mistaken for dsh's "[Image #N]".
+    text = _STAGED_RE.sub(
+        lambda m: f"[image {add_source(sources, attached[m.group()])}]"
+        if attached and m.group() in attached else m.group(), text)
+    text = _REX_PASTE_RE.sub(replace, text)
+    return re.sub(r'@("?)(\[image \d+\])\1', r"\2", text)
 
 
 def _read_paste(path: str) -> bytes:

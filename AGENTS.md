@@ -20,6 +20,8 @@ Fork of https://github.com/ana52070/museai-acp.
   of linked files to muse.ai. `tests/test_bash_only.py` checks this.
 - `images.py` may open only image blocks from the client and Rex's own
   `rex-clipboard-<uuid>` paste files. Do not widen it to other paths.
+- dsh-tui sends an `@path` image as a block and also leaves the path in the text.
+  Each picture must reach Muse once (`match_mentions` in `images.py`).
 - Every upstream message spends the user's muse.ai quota. Do not add hidden turns
   (nudges, completion probes).
 - An idle warm pool refills once, then waits for the next session.

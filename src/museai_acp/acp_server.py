@@ -44,7 +44,15 @@ from .compaction import (
     truncate_tool_result,
 )
 from .config import Config
-from .images import Image, ImageError, decode_block, prepare, take_rex_pastes
+from .images import (
+    Image,
+    ImageError,
+    add_source,
+    decode_block,
+    match_mentions,
+    prepare,
+    take_rex_pastes,
+)
 from .parser import TextEvent, ToolCall, ToolCallParser, ToolParseError, parse_all
 from .prompts import (
     APPROVAL_ASK_DESCRIPTION,
@@ -1352,13 +1360,18 @@ def _flatten_prompt(prompt: list) -> tuple[str, list[bytes]]:
     if isinstance(prompt, str):
         return take_rex_pastes(prompt, images), images
     chunks = []
+    blocks = [decode_block(_field(b, "data")) for b in prompt or [] if _field(b, "type") == "image"]
+    typed = "\n".join(_field(b, "text") for b in prompt or [] if _field(b, "type") == "text")
+    attached, pending = match_mentions(typed, blocks), iter(blocks)
     for block in prompt or []:
-        kind = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
+        kind = _field(block, "type") or None
         if kind == "text":
-            chunks.append(take_rex_pastes(_field(block, "text"), images))
+            chunks.append(take_rex_pastes(_field(block, "text"), images, attached))
         elif kind == "image":
-            images.append(decode_block(_field(block, "data")))
-            chunks.append(f"[image {len(images)}]")
+            known = len(images)
+            number = add_source(images, next(pending))
+            if number > known:  # otherwise the text already names it
+                chunks.append(f"[image {number}]")
         elif kind == "resource":
             resource = _field(block, "resource")
             text, name = _field(resource, "text"), _uri_name(_field(resource, "uri"))

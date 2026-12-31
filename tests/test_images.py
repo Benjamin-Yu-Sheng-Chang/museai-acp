@@ -110,6 +110,42 @@ async def test_commands_still_work(agent_setup):  # noqa: F811
     assert "Unknown command `/nope`" in _agent_text(client)
 
 
+def image_block(data):
+    return {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": "image/png"}
+
+
+@pytest.mark.parametrize("resized", [False, True])
+@pytest.mark.parametrize("quote", ["", '"'])
+async def test_dsh_mention_with_its_block_is_one_picture(agent_setup, paste, resized, quote):  # noqa: F811
+    agent, session, upstream, _client = agent_setup
+    calls = record(upstream)
+    block = png(1, 1) if resized else png()
+    await ask(agent, session, {"type": "text", "text": f"@{quote}{paste}{quote} Can u see the image"},
+              image_block(block))
+    text, sent = calls[0]
+    assert text.endswith("User request:\n[image 1] Can u see the image")
+    assert [i.data for i in sent] == [block]
+
+
+async def test_mentions_and_staged_images_keep_their_order(agent_setup, paste):  # noqa: F811
+    agent, session, upstream, _client = agent_setup
+    calls = record(upstream)
+    first, second, third = png(1, 1), png(3, 3), png(4, 4)
+    await ask(agent, session, {"type": "text", "text": f"[Image #1] vs @{paste} vs @a.png"},
+              image_block(first), image_block(second), image_block(third))
+    text, sent = calls[0]
+    assert text.endswith("[image 1] vs [image 2] vs @a.png\n\n[image 3]")
+    assert [i.data for i in sent] == [first, second, third]
+
+
+async def test_mention_dsh_could_not_attach_is_still_sent(agent_setup, paste):  # noqa: F811
+    agent, session, upstream, _client = agent_setup
+    calls = record(upstream)
+    await ask(agent, session, {"type": "text", "text": f"@{paste} vs @other.png"},
+              image_block(png(3, 3)))
+    assert [i.data for i in calls[0][1]] == [png(), png(3, 3)]
+
+
 def test_only_real_rex_paste_paths_match():
     name = paste_name()
     for path in (f"/Users/me/{name}", f"/tmp/{name}", f"/var/folders/a/b/T/x/{name}",
