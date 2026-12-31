@@ -14,13 +14,16 @@ Fork of https://github.com/ana52070/museai-acp.
 - Replies must be plain text: the client is a terminal. `PLAIN_TEXT_RULES` in
   `src/museai_acp/prompts.py` applies to both modes, and `src/museai_acp/widgets.py`
   removes any `[[hatch_widget:...]]` marker that still appears.
-- Every upstream message spends the user's muse.ai quota. Do not add hidden turns.
-  The completion probe runs only after tool use, or when a reply promises work or
-  ends at a colon.
+- `bash` is the only local tool, and every command asks unless the user picked `auto`.
+  Do not add tools, auto-approved commands or an "always allow" option.
+- Never send the folder path, file listings, project instruction files or the contents
+  of linked files to muse.ai. `tests/test_bash_only.py` checks this.
+- Every upstream message spends the user's muse.ai quota. Do not add hidden turns
+  (nudges, completion probes).
 - An idle warm pool refills once, then waits for the next session.
 - `prompts.py` must stay ASCII (a test checks this).
 
 ## Tests
 
-- `python -m pytest -q` (needs the `dev` extra). `test_npm_*`, `test_web_fetch.py` and
-  `test_mcp_hub.py` bind local ports, so they fail in a sandbox that forbids that.
+- `python -m pytest -q` (needs the `dev` extra). `test_npm_*` binds
+  local ports, so it fails in a sandbox that forbids that.

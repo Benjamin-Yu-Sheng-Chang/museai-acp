@@ -12,9 +12,16 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .project_context import bounded_text
-
 log = logging.getLogger(__name__)
+
+
+def bounded_text(text: str, limit: int) -> str:
+    """按 UTF-8 字节裁剪，保留明确标记。"""
+    raw = text.encode("utf-8")
+    if len(raw) <= limit:
+        return text
+    note = "\n[truncated]"
+    return raw[:max(0, limit - len(note))].decode("utf-8", errors="ignore") + note
 
 
 def default_state_dir() -> Path:
@@ -58,20 +65,15 @@ class SessionStore:
                 if type(data.get(key)) not in (int, float):
                     raise ValueError("invalid timestamp")
                 datetime.fromtimestamp(data[key], UTC)
-            for key in ("plan", "touched_files", "recent_calls", "transcript"):
+            for key in ("recent_calls", "transcript"):
                 if not isinstance(data.get(key, []), list):
                     raise ValueError(f"invalid {key}")
-            if any(not isinstance(i, dict) or not isinstance(i.get("text"), str)
-                   or i.get("status") not in {"pending", "in_progress", "done"}
-                   for i in data.get("plan", [])):
-                raise ValueError("invalid plan")
-            for key in ("first_user_request", "latest_user_request", "summary", "client_instructions"):
+            for key in ("first_user_request", "latest_user_request", "summary"):
                 if not isinstance(data.get(key, ""), str):
                     raise ValueError(f"invalid {key}")
             if any(not isinstance(data.get(key, ""), str) for key in ("mode", "approval", "title")):
                 raise ValueError("invalid session metadata")
-            if any(not isinstance(i, str) for key in ("touched_files", "recent_calls")
-                   for i in data.get(key, [])):
+            if any(not isinstance(i, str) for i in data.get("recent_calls", [])):
                 raise ValueError("invalid state entries")
             data["transcript"] = trim_transcript(data.get("transcript", []))
             return data

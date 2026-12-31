@@ -5,7 +5,7 @@ official ``agent-client-protocol`` SDK for transport and framing, and adding:
 
   * session lifecycle mapped onto warm-pooled muse.ai threads;
   * two modes (``local_coding`` / ``cloud_muse``) and three approval policies;
-  * the upstream-stream <-> local-tool loop, with per-turn tool budget;
+  * the upstream-stream <-> local-tool loop, with per-turn command budget;
   * cancellation that unwinds both the upstream poll and any child process;
   * slash commands surfaced as ``available_commands_update``.
 
@@ -20,21 +20,19 @@ import contextlib
 import json
 import logging
 import os
-import platform
 import re
 import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from urllib.parse import unquote
 
 import acp
 from acp import RequestError
 from acp.interfaces import Agent, Client
 
 from . import __version__
-from .background import BackgroundManager
 from .compaction import (
-    HISTORY_LIMIT,
     MAX_COMPACTIONS_PER_TURN,
     MIN_SUMMARY_CHARS,
     clamp_utf8,
@@ -46,48 +44,22 @@ from .compaction import (
     truncate_tool_result,
 )
 from .config import Config
-from .mcp_hub import McpHub
 from .parser import TextEvent, ToolCall, ToolCallParser, ToolParseError, parse_all
-from .project_context import (
-    Instruction,
-    bounded_text,
-    client_instructions,
-    collect_instructions,
-    flatten_prompt,
-    render_instructions,
-)
 from .prompts import (
     APPROVAL_ASK_DESCRIPTION,
     APPROVAL_AUTO_DESCRIPTION,
     APPROVAL_READ_ONLY_DESCRIPTION,
     CLOUD_MUSE_MODE_DESCRIPTION,
     LOCAL_CODING_MODE_DESCRIPTION,
-    auto_nudge_message,
-    budget_wrapup_message,
-    build_mode_transition_prompt,
     build_system_prompt,
-    completion_probe_message,
-    continuation_message,
     handoff_summary_request,
-    loop_breaker_note,
-    progress_notice,
-    remaining_plan,
     tool_result_message,
 )
-from .security import (
-    ApprovalMode,
-    SandboxError,
-    command_head,
-    describe_denial,
-    global_env_mutation_reason,
-    resolve_in_workspace,
-    should_auto_approve,
-)
-from .session_store import SessionStore, trim_transcript
+from .security import ApprovalMode, global_env_mutation_reason
+from .session_store import SessionStore, bounded_text, trim_transcript
 from .thread_pool import WarmThreadPool
-from .tools import TOOL_NAMES, ToolResult, dispatch_tool
+from .tools import TOOL_NAME, ToolResult, run_bash, truncate_middle
 from .transport import AuthRequired, Cancelled, ReplyChunk, Upstream, UpstreamError
-from .web import inspect_url, normalize_host, private_address_reason, web_fetch
 from .widgets import WIDGET_ONLY_NOTE, WidgetFilter, strip_widgets
 
 log = logging.getLogger("museai_acp.server")
@@ -99,13 +71,11 @@ MODES = (MODE_LOCAL, MODE_CLOUD)
 CONFIG_APPROVAL = "approval_mode"
 
 SLASH_COMMANDS = [
-    ("shells", "List background shells with command, status, and duration"),
-    ("memory", "List loaded project instructions; /memory reload to refresh"),
     ("sessions", "List recently saved sessions for this directory"),
     ("mode", "Switch mode: /mode local_coding | cloud_muse"),
     ("status", "Show mode, approval policy, warm pool and login state"),
     ("compact", "Compact context now, keeping a handoff summary on a fresh thread"),
-    ("clear", "Clear context and plan and switch to a fresh thread"),
+    ("clear", "Clear context and switch to a fresh thread"),
     ("clear-pool", "Delete warm threads and rebuild the pool"),
     ("help", "List available slash commands"),
 ]
@@ -128,60 +98,29 @@ class Session:
     warm: bool = False
     applied_mode: str | None = None
     applied_approval: ApprovalMode | None = None
-    sent_local_prompt: bool = False
-    mcp_hub: McpHub | None = None
 
-    # upstream conversation history: roles are "user" / "assistant"
-    history: list[dict] = field(default_factory=list)
     thread_chars: int = 0
     compactions: int = 0
     turn_compactions: int = 0
     context_handoff: str = ""
     first_user_request: str = ""
     latest_user_request: str = ""
-    touched_files: set[str] = field(default_factory=set)
-    read_files: set[str] = field(default_factory=set)
-    background_shells: BackgroundManager = field(init=False)
     recent_calls: list[str] = field(default_factory=list)
-    instructions: list[Instruction] = field(default_factory=list)
-    client_instructions: str = ""
-    client_session_ref: str = ""
     transcript: list[dict] = field(default_factory=list)
     turn_visible: str = ""
     summary: str = ""
     updated_at: float = 0.0
     title: str = ""
 
-    plan: list[dict[str, str]] = field(default_factory=list)
-    task_done_attempts: int = 0
-    task_completed: bool = False
 
     # per-turn state
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     busy: bool = False
-    tool_steps: int = 0
-    tool_rounds: int = 0
-    tool_executions: int = 0
-    last_failed_tool_key: tuple[str, str] | None = None
-    repeated_tool_failures: int = 0
-
-    # tools the user chose "allow always" for, within this session
-    trusted: set[str] = field(default_factory=set)
-
-    def __post_init__(self) -> None:
-        self.background_shells = BackgroundManager(self.cwd)
 
     def reset_turn(self) -> None:
         self.cancel = asyncio.Event()
         self.busy = False
-        self.task_done_attempts = 0
-        self.task_completed = False
-        self.tool_steps = 0
-        self.tool_rounds = 0
-        self.tool_executions = 0
         self.turn_compactions = 0
-        self.last_failed_tool_key = None
-        self.repeated_tool_failures = 0
         self.turn_visible = ""
 
 
@@ -309,11 +248,9 @@ class MuseAIAgent(Agent):
             protocol_version=acp.PROTOCOL_VERSION,
             agent_capabilities=acp.schema.AgentCapabilities(
                 load_session=self._store.enabled,
-                mcp_capabilities=acp.schema.McpCapabilities(http=True, sse=True),
                 session_capabilities=acp.schema.SessionCapabilities(
                     close=acp.schema.SessionCloseCapabilities(),
                     list=acp.schema.SessionListCapabilities() if self._store.enabled else None,
-                    system_prompt=acp.schema.SessionSystemPromptCapabilities(),
                 ),
                 prompt_capabilities=acp.schema.PromptCapabilities(
                     image=False, audio=False, embedded_context=True
@@ -367,20 +304,8 @@ class MuseAIAgent(Agent):
             )
         return resolved_cwd
 
-    def _client_instructions(self, prompt) -> str:
-        try:
-            return client_instructions(prompt)
-        except ValueError as exc:
-            raise RequestError.invalid_params({"detail": str(exc)}) from exc
-
-    async def new_session(self, cwd: str, mcp_servers=None,
-                          system_prompt=None, **kwargs) -> acp.NewSessionResponse:
+    async def new_session(self, cwd: str, mcp_servers=None, **kwargs) -> acp.NewSessionResponse:
         resolved_cwd = self._validate_cwd(cwd)
-        client_text = self._client_instructions(system_prompt)
-        raw_meta = _extract_request_meta(kwargs)
-        if raw_meta:
-            log.debug("session/new metadata: %s", _format_meta_for_log(raw_meta))
-        client_ref = _find_client_session_ref(raw_meta)
 
         mode = self._config.default_mode if self._config.default_mode in MODES else MODE_LOCAL
         approval = ApprovalMode.parse(self._config.default_approval_mode)
@@ -396,8 +321,6 @@ class MuseAIAgent(Agent):
             approval=approval,
             created_at=_now(),
             warm=warm,
-            client_instructions=client_text,
-            client_session_ref=client_ref,
         )
         await self._open_session(session, mcp_servers)
         self._save_session(session)
@@ -409,20 +332,9 @@ class MuseAIAgent(Agent):
 
     async def _open_session(self, session: Session, mcp_servers) -> None:
         session_id = session.session_id
-        session.instructions = collect_instructions(
-            session.cwd, enabled=self._config.project_instructions)
-        session.mcp_hub = McpHub(
-            cwd=session.cwd,
-            connect_timeout=self._config.mcp_connect_timeout_sec,
-            output_limit=self._config.shell_output_limit,
-        )
+        if mcp_servers:
+            log.info("ignoring %d MCP server(s): bash is the only local tool", len(mcp_servers))
         self._owned_threads.add(session.thread_id)
-        try:
-            await session.mcp_hub.connect(mcp_servers or [])
-        except BaseException:
-            await session.mcp_hub.aclose()
-            await self._cleanup_thread(session)
-            raise
         self._sessions[session_id] = session
         log.info(
             "session/new id=%s mode=%s approval=%s cwd=%s thread=%s warm=%s",
@@ -450,13 +362,10 @@ class MuseAIAgent(Agent):
             "session_id": session.session_id, "cwd": session.cwd,
             "title": session.title, "created_at": session.created_at,
             "updated_at": session.updated_at, "mode": session.mode,
-            "approval": session.approval.value, "plan": session.plan,
-            "touched_files": sorted(session.touched_files),
+            "approval": session.approval.value,
             "first_user_request": session.first_user_request,
             "latest_user_request": session.latest_user_request,
             "recent_calls": session.recent_calls, "summary": session.summary,
-            "client_instructions": session.client_instructions,
-            "client_session_ref": session.client_session_ref,
             "transcript": session.transcript,
         })
 
@@ -479,16 +388,10 @@ class MuseAIAgent(Agent):
             next_cursor=str(offset + 50) if offset + 50 < len(records) else None,
         )
 
-    async def load_session(self, cwd: str, session_id: str, mcp_servers=None,
-                           system_prompt=None, **kwargs):
+    async def load_session(self, cwd: str, session_id: str, mcp_servers=None, **kwargs):
         if not self._store.enabled:
             raise RequestError.invalid_params({"detail": "session persistence is disabled"})
         resolved_cwd = self._validate_cwd(cwd)
-        client_text = self._client_instructions(system_prompt)
-        raw_meta = _extract_request_meta(kwargs)
-        if raw_meta:
-            log.debug("session/load metadata: %s", _format_meta_for_log(raw_meta))
-        client_ref = _find_client_session_ref(raw_meta)
         session = self._sessions.get(session_id)
         approval_reset = False
         if session is not None and session.busy:
@@ -501,21 +404,16 @@ class MuseAIAgent(Agent):
                 log.warning("session %s cwd changed: %s -> %s", session_id,
                             record["cwd"], resolved_cwd)
             thread_id, warm = await self._acquire_thread()
-            stored_ref = record.get("client_session_ref", "")
             session = Session(
                 session_id=session_id, cwd=resolved_cwd, thread_id=thread_id, warm=warm,
                 mode=record.get("mode") if record.get("mode") in MODES else MODE_LOCAL,
                 approval=ApprovalMode.parse(record.get("approval", "ask")),
                 created_at=record["created_at"], updated_at=record["updated_at"],
-                title=record.get("title", ""), plan=record.get("plan", []),
-                touched_files=set(record.get("touched_files", [])),
+                title=record.get("title", ""),
                 first_user_request=record.get("first_user_request", ""),
                 latest_user_request=record.get("latest_user_request", ""),
                 recent_calls=record.get("recent_calls", []), summary=record.get("summary", ""),
                 transcript=record.get("transcript", []),
-                client_instructions=client_text if system_prompt is not None
-                else record.get("client_instructions", ""),
-                client_session_ref=client_ref or (stored_ref if isinstance(stored_ref, str) else ""),
             )
             default_approval = ApprovalMode.parse(self._config.default_approval_mode)
             if session.approval is ApprovalMode.AUTO and default_approval is not ApprovalMode.AUTO:
@@ -523,27 +421,10 @@ class MuseAIAgent(Agent):
                 approval_reset = True
             session.context_handoff = handoff_message(restored_summary(
                 session.summary, session.transcript, session.first_user_request,
-                session.latest_user_request, session.plan, session.touched_files,
-                session.recent_calls), session.plan)
+                session.latest_user_request, session.recent_calls))
             await self._open_session(session, mcp_servers)
         else:
-            await asyncio.to_thread(session.background_shells.close)
-            session.background_shells = BackgroundManager(resolved_cwd)
-            session.read_files.clear()
-            session.trusted.clear()
-            if os.path.normcase(session.cwd) != os.path.normcase(resolved_cwd):
-                log.warning("session %s cwd changed: %s -> %s", session_id,
-                            session.cwd, resolved_cwd)
-                if session.mcp_hub is not None:
-                    await session.mcp_hub.aclose()
-                session.cwd = resolved_cwd
-                await self._open_session(session, mcp_servers)
-            if system_prompt is not None:
-                session.client_instructions = client_text
-            if client_ref:
-                session.client_session_ref = client_ref
-            session.instructions = collect_instructions(
-                session.cwd, enabled=self._config.project_instructions)
+            session.cwd = resolved_cwd
             session.applied_mode = None
         # 回放直接使用 update，避免重复加入 transcript。
         for entry in session.transcript:
@@ -551,21 +432,12 @@ class MuseAIAgent(Agent):
                      else acp.schema.AgentMessageChunk)
             await self._update(session_id, chunk(content=acp.schema.TextContentBlock(
                 type="text", text=entry["text"])))
-        if session.plan:
-            await self._update(session_id, self._plan_update(session))
         if approval_reset:
             await self._chunk(session_id, "恢复会话时，审批模式已重置为配置默认值 "
                               f"`{session.approval.value}`。可在客户端审批设置中重新选择 `auto`。")
         self._save_session(session)
         return acp.schema.LoadSessionResponse(
             modes=self._mode_state(session.mode), config_options=self._config_options(session.approval))
-
-    def _plan_update(self, session: Session):
-        return acp.schema.AgentPlanUpdate(entries=[
-            acp.schema.PlanEntry(content=item["text"], priority="medium",
-                                 status="completed" if item["status"] == "done" else item["status"])
-            for item in session.plan
-        ])
 
     async def _acquire_thread(self) -> tuple[str, bool]:
         """Take a warm thread when available, else create one now."""
@@ -595,10 +467,7 @@ class MuseAIAgent(Agent):
             return
 
         session.cancel.set()
-        await asyncio.to_thread(session.background_shells.close)
         self._save_session(session)
-        if session.mcp_hub is not None:
-            await session.mcp_hub.aclose()
         log.info("session/close id=%s thread=%s", session_id, session.thread_id)
 
         # Delete the scratch thread in the background: the client should not
@@ -673,7 +542,7 @@ class MuseAIAgent(Agent):
         if session is None:
             raise RequestError.invalid_params({"detail": f"unknown session {session_id}"})
 
-        text = _flatten_prompt(prompt, session, allow_outside_cwd=self._config.allow_outside_cwd)
+        text = _flatten_prompt(prompt)
         if not text.strip():
             return acp.PromptResponse(stop_reason="end_turn")
 
@@ -755,7 +624,6 @@ class MuseAIAgent(Agent):
         session.thread_chars = 0
         session.applied_mode = None
         session.applied_approval = None
-        session.sent_local_prompt = False
         self._spawn(self._cleanup_thread(old_thread), name=f"cleanup-{old_thread}")
         # close_session 或 aclose 可能在获取新线程期间已移除会话。
         if self._closed or session.session_id not in self._sessions:
@@ -795,11 +663,11 @@ class MuseAIAgent(Agent):
         if len(summary) < MIN_SUMMARY_CHARS:
             summary = fallback_summary(
                 session.first_user_request, session.latest_user_request,
-                session.plan, session.touched_files, session.recent_calls,
+                session.recent_calls,
                 session.context_handoff,
             )
         await self._replace_thread(session)
-        session.context_handoff = handoff_message(summary, session.plan)
+        session.context_handoff = handoff_message(summary)
         session.summary = summary
         self._save_session(session)
         session.compactions += 1
@@ -866,209 +734,55 @@ class MuseAIAgent(Agent):
 
     async def _run_local_turn(self, session: Session, text: str,
                               cancel: asyncio.Event) -> None:
-        """Drive the upstream stream <-> local tool loop for one turn."""
+        """Send the message, run any bash calls, and repeat until there are none."""
         pending = text
-        session.tool_steps = 0
-        session.tool_rounds = 0
-        session.tool_executions = 0
-        consecutive_nudges = 0
-        total_nudges = 0
-        idle_continues = 0
-        completion_probes = 0
-        is_probe = False
-        session.task_done_attempts = 0
-        session.task_completed = False
-
+        rounds = steps = 0
         while True:
             if cancel.is_set():
                 raise Cancelled()
-
-            if not is_probe:
-                await self._maybe_compact(session, pending)
-            probe_prompt = pending
-            reply, calls, plain_text = await self._send_upstream(
-                session, pending, cancel, parse_tools=True,
-                buffer_output=is_probe, record_history=not is_probe,
-            )
-
+            await self._maybe_compact(session, pending)
+            reply, calls, _plain = await self._send_upstream(
+                session, pending, cancel, parse_tools=True)
             if cancel.is_set():
                 raise Cancelled()
-
-            if is_probe:
-                is_probe = False
-                if not calls and _is_completion_probe_done(reply):
-                    return
-                session.history.append({"role": "user", "content": probe_prompt})
-                session.history.append({"role": "assistant", "content": reply})
-                del session.history[:-HISTORY_LIMIT]
-                if plain_text:
-                    await self._chunk(session.session_id, plain_text)
-
             if not calls:
-                stripped_reply = reply.strip()
-                if _is_user_question(stripped_reply):
-                    return
-                needs_completion = bool(remaining_plan(session.plan)) and session.tool_executions > 0
-                has_budget = (
-                    session.tool_rounds < self._config.max_tool_rounds
-                    and session.tool_steps < self._config.max_tool_steps
-                )
-                if needs_completion:
-                    if idle_continues < self._config.max_idle_continues and has_budget:
-                        idle_continues += 1
-                        pending = continuation_message(session.plan)
-                        continue
-                    should_retry = True
-                else:
-                    intentional_reply = _should_auto_nudge(reply)
-                    incomplete_after_tools = not intentional_reply and session.tool_rounds > 0 and (
-                        not stripped_reply
-                        or re.fullmatch(r"[\u4e00-\u9fff]{1,2}", stripped_reply) is not None
-                        or ("\n" not in stripped_reply and stripped_reply.endswith((":", "：")))
-                    )
-                    should_retry = (
-                        self._upstream.name != "mock"
-                        and (incomplete_after_tools or intentional_reply)
-                    )
-                    if (should_retry and consecutive_nudges < self._config.auto_nudge_limit
-                            and total_nudges < 4 and has_budget):
-                        consecutive_nudges += 1
-                        total_nudges += 1
-                        pending = auto_nudge_message(
-                            consecutive_nudges, incomplete_after_tools=incomplete_after_tools
-                        )
-                        continue
-                    if not should_retry:
-                        compact_reply_len = len(re.sub(r"\s+", "", reply))
-                        if (
-                            self._upstream.name != "mock"
-                            and 0 < compact_reply_len <= 600
-                            # Each probe is a full extra muse.ai turn: skip it for plain Q&A.
-                            and (session.tool_rounds > 0 or _promises_action(reply))
-                            and completion_probes < self._config.completion_probe_limit
-                            and has_budget
-                        ):
-                            completion_probes += 1
-                            pending = completion_probe_message()
-                            is_probe = True
-                            continue
-                if should_retry:
-                    log.warning("upstream stopped without a complete answer or another tool call")
-                    await self._chunk(
-                        session.session_id,
-                        "\n\n_(muse.ai stopped without a complete answer or another tool call; "
-                        "send 'continue' to retry.)_",
-                    )
-
-                if not session.turn_visible and not plain_text.strip() and not reply.strip():
-                    await self._chunk(
-                        session.session_id, "(muse.ai returned an empty reply)"
-                    )
+                if not session.turn_visible and not reply.strip():
+                    await self._chunk(session.session_id, "(muse.ai returned an empty reply)")
                 return
 
-            # muse.ai can publish the same tool call twice (a commentary message and
-            # its restatement); running an identical call twice in one batch is never
-            # intended and would double-apply edits.
-            unique_calls: list[ToolCall] = []
-            seen_keys: set[tuple[str, str]] = set()
+            # muse.ai can publish the same call twice (commentary and its restatement).
+            unique: dict[str, ToolCall] = {}
             for call in calls:
-                key = (call.name, json.dumps(call.arguments, sort_keys=True, ensure_ascii=True))
-                if key in seen_keys and not call.notes:
-                    log.info("dropping duplicate %s call in one batch", call.name)
-                    continue
-                seen_keys.add(key)
-                unique_calls.append(call)
-            calls = unique_calls
+                key = json.dumps([call.name, call.arguments, call.notes], sort_keys=True)
+                unique.setdefault(key, call)
+            calls = list(unique.values())
 
-            for index, call in enumerate(calls):
-                if call.name == "task_done":
-                    if index + 1 < len(calls):
-                        log.debug("Ignoring %s calls after task_done", len(calls) - index - 1)
-                    calls = calls[:index + 1]
-                    break
-            # task_done remains available for the final summary at the hard limit.
-            completion_only = all(call.name == "task_done" for call in calls)
-            if (session.tool_rounds >= self._config.max_tool_rounds
-                    and (not completion_only
-                         or session.tool_rounds > self._config.max_tool_rounds)):
-                await self._chunk(
-                    session.session_id,
-                    "\n\n_Stopped: this turn reached the tool-round budget of "
-                    f"{self._config.max_tool_rounds}. Send a follow-up message to "
-                    "continue._\n",
-                )
-                return
-
-            requested_count = len(calls)
+            skipped = len(calls) - self._config.max_calls_per_round
             calls = calls[:self._config.max_calls_per_round]
-            truncated_count = requested_count - len(calls)
-
-            budget_calls = sum(call.name not in {"update_plan", "task_done"} for call in calls)
-            if session.tool_steps + budget_calls > self._config.max_tool_steps:
+            if (rounds >= self._config.max_tool_rounds
+                    or steps + len(calls) > self._config.max_tool_steps):
                 await self._chunk(
                     session.session_id,
-                    "\n\n_Stopped: this turn reached the tool-call budget of "
-                    f"{self._config.max_tool_steps}. Send a follow-up message to "
-                    "continue._\n",
+                    "\n\n_Stopped: this turn reached its command budget. "
+                    "Send a follow-up message to continue._\n",
                 )
                 return
+            rounds += 1
+            steps += len(calls)
 
-            executions_before = session.tool_executions
-            if not completion_only:
-                session.tool_rounds += 1
             results = await self._execute_calls(session, calls)
-
             if cancel.is_set():
                 raise Cancelled()
-
-            session.tool_steps += budget_calls
-            if session.task_completed:
-                return
-            if completion_only:
-                session.tool_rounds += 1
-            if session.tool_executions > executions_before:
-                consecutive_nudges = 0
-                idle_continues = 0
-
-            if truncated_count:
-                results.append(
-                    f"[ERROR] Per-round call limit "
-                    f"{self._config.max_calls_per_round}: "
-                    f"executed only the first {len(calls)} calls; "
-                    f"{truncated_count} remaining calls were truncated and were "
-                    "not executed. Continue with those calls next round."
-                )
-
-            remaining_rounds = (
-                self._config.max_tool_rounds - session.tool_rounds
-            )
-            remaining_steps = (
-                self._config.max_tool_steps - session.tool_steps
-            )
-            if remaining_rounds <= 2 or remaining_steps <= 6:
-                results.append(
-                    budget_wrapup_message(remaining_rounds, remaining_steps)
-                )
-
+            if skipped > 0:
+                results.append(f"[ERROR] {skipped} more call(s) were not run: too many at once.")
             pending = tool_result_message(fit_results_to_bytes([
                 truncate_tool_result(result, self._config.max_tool_result_chars)
                 for result in results
             ], self._config.max_tool_batch_bytes))
-            checkpoint = bool(self._config.checkpoint_rounds and
-                              session.tool_rounds % self._config.checkpoint_rounds == 0)
-            refresh = bool(self._config.protocol_refresh_rounds and
-                           session.tool_rounds % self._config.protocol_refresh_rounds == 0)
-            if session.tool_rounds and not completion_only and (checkpoint or refresh):
-                pending += "\n\n" + progress_notice(
-                    session.plan, session.mcp_hub.tools if session.mcp_hub else (),
-                    checkpoint=checkpoint, refresh=refresh,
-                )
 
     async def _send_upstream(self, session: Session, text: str,
                              cancel: asyncio.Event, *,
                              parse_tools: bool = False,
-                             buffer_output: bool = False,
-                             record_history: bool = True,
                              ) -> tuple[str, list[ToolCall], str]:
         """Send one message and stream the reply into the client.
 
@@ -1076,9 +790,7 @@ class MuseAIAgent(Agent):
         :class:`ToolCallParser` *before* anything reaches the client. That is
         what keeps a half-written ``<muse_tool`` out of the chat body: the
         parser holds back any suffix that could still become a tag, and only
-        releases text it is sure about. When ``buffer_output`` is set, text is
-        accumulated locally instead of streamed so the caller can inspect it
-        first.
+        releases text it is sure about.
 
         Returns ``(full_reply, tool_calls, visible_text)``.
         """
@@ -1087,26 +799,20 @@ class MuseAIAgent(Agent):
         plain: list[str] = []
         streamed_any = False
         received_chars = 0
-        chunk_queue: asyncio.Queue[str | None] | None = None
-        drain_task: asyncio.Task[None] | None = None
-        if not buffer_output:
-            chunk_queue = asyncio.Queue()
+        chunk_queue: asyncio.Queue[str | None] = asyncio.Queue()
 
-            async def _drain_chunks() -> None:
-                assert chunk_queue is not None
-                while (piece := await chunk_queue.get()) is not None:
-                    await self._chunk(session.session_id, piece)
+        async def _drain_chunks() -> None:
+            while (piece := await chunk_queue.get()) is not None:
+                await self._chunk(session.session_id, piece)
 
-            drain_task = asyncio.create_task(_drain_chunks())
-
+        drain_task = asyncio.create_task(_drain_chunks())
         widgets = WidgetFilter()
 
         def show(piece: str) -> None:
             if not piece:
                 return
             plain.append(piece)
-            if chunk_queue is not None:
-                chunk_queue.put_nowait(piece)
+            chunk_queue.put_nowait(piece)
 
         def emit_text(piece: str) -> None:
             show(widgets.feed(piece))
@@ -1167,16 +873,10 @@ class MuseAIAgent(Agent):
                         raise Cancelled() from exc
                     if isinstance(exc, (AuthRequired, Cancelled)) or not exc.retryable or attempt == 3:
                         raise
-                    if buffer_output:
-                        log.debug(
-                            "upstream hiccup during buffered request, retrying %d/3",
-                            attempt + 1,
-                        )
-                    else:
-                        await self._chunk(
-                            session.session_id,
-                            f"_(muse.ai connection hiccup, retrying {attempt + 1}/3…)_\n",
-                        )
+                    await self._chunk(
+                        session.session_id,
+                        f"_(muse.ai connection hiccup, retrying {attempt + 1}/3…)_\n",
+                    )
                     try:
                         await asyncio.wait_for(cancel.wait(), timeout=(1, 3, 8)[attempt])
                     except TimeoutError:
@@ -1202,42 +902,21 @@ class MuseAIAgent(Agent):
                 reply = WIDGET_ONLY_NOTE
                 show(reply)
         finally:
-            if chunk_queue is not None and drain_task is not None:
-                chunk_queue.put_nowait(None)
-                await drain_task
+            chunk_queue.put_nowait(None)
+            await drain_task
 
-        if record_history:
-            session.history.append({"role": "user", "content": text})
-            session.history.append({"role": "assistant", "content": reply})
-            del session.history[:-HISTORY_LIMIT]
         return reply, calls, "".join(plain)
 
     def _with_system_context(self, session: Session, text: str) -> str:
-        """首次注入完整规则，并在模式或审批策略变更后同步上游。"""
-        platform_hint = f"{platform.system()} {platform.release()}"
-        if session.applied_mode is None:
-            prompt = build_system_prompt(
-                session.mode, session.approval.value, session.cwd,
-                platform_hint=platform_hint,
-                mcp_tools=session.mcp_hub.tools if session.mcp_hub else None,
-                project_instructions=render_instructions(session.instructions,
-                                                         session.client_instructions),
-                client_session_ref=session.client_session_ref,
-            )
-        elif (session.mode != session.applied_mode
-              or session.approval != session.applied_approval):
-            prompt = build_mode_transition_prompt(
-                session.mode, session.approval.value, session.cwd,
-                include_local_rules=(session.mode == MODE_LOCAL and not session.sent_local_prompt),
-                platform_hint=platform_hint,
-                mcp_tools=session.mcp_hub.tools if session.mcp_hub else None,
-                client_session_ref=session.client_session_ref,
-            )
-        else:
+        """Prefix the rules on a new thread and whenever mode or approval changes."""
+        current = (session.mode, session.approval)
+        previous = (session.applied_mode, session.applied_approval)
+        if current == previous:
             return text
-        session.applied_mode = session.mode
-        session.applied_approval = session.approval
-        session.sent_local_prompt |= session.mode == MODE_LOCAL
+        prompt = build_system_prompt(session.mode, session.approval.value)
+        if session.applied_mode is not None:
+            prompt = "[System update] These rules replace the earlier ones.\n\n" + prompt
+        session.applied_mode, session.applied_approval = current
         return f"{prompt}\n\n---\n\nUser request:\n{text}"
 
     async def _execute_calls(self, session: Session,
@@ -1249,35 +928,9 @@ class MuseAIAgent(Agent):
                 f"{call.name}: " + json.dumps(call.arguments, ensure_ascii=False)[:400]
             )
             del session.recent_calls[:-8]
-            result_text = await self._execute_one(session, call)
-            key = (
-                call.name,
-                json.dumps(
-                    call.arguments,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    ensure_ascii=True,
-                ),
-            )
-
-            if result_text.startswith("[ERROR]"):
-                if key == session.last_failed_tool_key:
-                    session.repeated_tool_failures += 1
-                else:
-                    session.repeated_tool_failures = 1
-                session.last_failed_tool_key = key
-                if session.repeated_tool_failures >= 3:
-                    result_text += (
-                        "\n\n" + loop_breaker_note(call.name, session.repeated_tool_failures)
-                    )
-            else:
-                session.last_failed_tool_key = None
-                session.repeated_tool_failures = 0
-
-            results.append(result_text)
-            if session.cancel.is_set() or session.task_completed:
+            results.append(await self._execute_one(session, call))
+            if session.cancel.is_set():
                 break
-
         return results
 
     async def _execute_one(self, session: Session, call: ToolCall) -> str:
@@ -1312,10 +965,11 @@ class MuseAIAgent(Agent):
             )
             return f"[ERROR] {message}"
 
-        if call.name in {"update_plan", "task_done"}:
-            if session.cancel.is_set():
-                return "[ERROR] Cancelled by user."
-            return await self._execute_internal(session, call)
+        if call.name != TOOL_NAME:
+            return f"[ERROR] unknown tool {call.name!r}. The only tool is {TOOL_NAME}."
+        command = call.arguments.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return '[ERROR] Expected {"command": "..."}'
 
         tool_call_id = f"call-{uuid.uuid4().hex[:12]}"
         label, kind = _describe_call(call)
@@ -1336,7 +990,7 @@ class MuseAIAgent(Agent):
         # 2. gate it
         try:
             approved, denial_reason = await self._gate(
-                session, call, tool_call_id, kind
+                session, call, tool_call_id
             )
         except Cancelled:
             session.cancel.set()
@@ -1413,55 +1067,15 @@ class MuseAIAgent(Agent):
         progress_task = asyncio.create_task(drain_progress())
         watcher = asyncio.create_task(watch_cancel())
         try:
-            if call.name.startswith("mcp__") and session.mcp_hub is not None:
-                result = await session.mcp_hub.call_tool(
-                    call.name, call.arguments, self._config.shell_timeout_sec,
-                    cancel=cancel,
-                )
-            elif call.name == "web_fetch":
-                result = await asyncio.to_thread(
-                    web_fetch, str(call.arguments.get("url") or ""),
-                    call.arguments.get("max_chars", 20000),
-                    allow_private=session.approval is ApprovalMode.ASK,
-                )
-            else:
-                dispatch_kwargs: dict[str, object] = {
-                    "config": self._config,
-                    "cancel_event": cancel_flag,
-                    "on_output": (
-                        on_output
-                        if call.name == "run_shell" and not call.arguments.get("background")
-                        else None
-                    ),
-                }
-                if call.name == "write_file":
-                    dispatch_kwargs["read_files"] = session.read_files
-                if call.name in {"shell_output", "kill_shell"} or (
-                    call.name == "run_shell" and call.arguments.get("background")
-                ):
-                    dispatch_kwargs["background_manager"] = session.background_shells
-                result = await loop.run_in_executor(
-                    None,
-                    lambda: dispatch_tool(
-                        session.cwd,
-                        call.name,
-                        call.arguments,
-                        **dispatch_kwargs,
-                    ),
-                )
-            session.tool_executions += 1
-            if call.name == "read_file" and result.ok and not cancel.is_set():
-                try:
-                    target = resolve_in_workspace(
-                        session.cwd,
-                        str(call.arguments.get("path") or ""),
-                        allow_outside=self._config.allow_outside_cwd,
-                    )
-                    session.read_files.add(os.path.normcase(str(target)))
-                except SandboxError:
-                    pass
-            if call.name in {"edit_file", "write_file"} and result.ok:
-                session.touched_files.add(str(call.arguments.get("path", "?")))
+            result = await loop.run_in_executor(
+                None,
+                lambda: run_bash(
+                    session.cwd, command, call.arguments.get("timeout_sec"),
+                    config=self._config, cancel_event=cancel_flag, on_output=on_output,
+                ),
+            )
+        except (TypeError, ValueError) as exc:
+            result = ToolResult(False, f"invalid arguments: {exc}")
         except Cancelled:
             cancel.set()
             result = ToolResult(
@@ -1504,176 +1118,44 @@ class MuseAIAgent(Agent):
             acp.schema.ToolCallProgress(
                 tool_call_id=tool_call_id,
                 status="completed" if result.ok else "failed",
-                content=_content_for(call, result),
+                content=_text_content(truncate_middle(result.output, 8000)),
                 raw_output={"output": result.output, "ok": result.ok},
             ),
         )
 
-        if result.diff:
-            await self._chunk(session.session_id, _fenced_diff(result.diff))
-
         return result.to_model_text()
 
-    async def _execute_internal(self, session: Session, call: ToolCall) -> str:
-        """内部生命周期工具无需审批或工具卡，计划直接通知客户端。"""
-        args = call.arguments
-        if call.name == "update_plan":
-            items = args.get("items")
-            if not isinstance(items, list) or any(
-                not isinstance(item, dict) or not isinstance(item.get("text"), str)
-                or not item["text"].strip() or not isinstance(item.get("status"), str)
-                or item["status"] not in {"pending", "in_progress", "done"}
-                for item in items
-            ):
-                return '[ERROR] Expected {"items":[{"text":"step","status":"pending|in_progress|done"}]}'
-            session.plan = [{"text": item["text"], "status": item["status"]} for item in items]
-            session.tool_executions += 1
-            self._save_session(session)
-            await self._update(session.session_id, self._plan_update(session))
-            return f"[OK] Plan updated; {len(remaining_plan(session.plan))} item(s) remaining."
-        if (not isinstance(args.get("summary"), str) or type(args.get("verified")) is not bool
-                or not isinstance(args.get("remaining"), list)
-                or any(not isinstance(item, str) for item in args["remaining"])):
-            return '[ERROR] Expected {"summary":"result","verified":true,"remaining":["unfinished step"]}'
-        session.task_done_attempts += 1
-        unfinished = remaining_plan(session.plan)
-        if unfinished and not args["remaining"] and session.task_done_attempts == 1:
-            return "[ERROR] Unfinished plan items: " + json.dumps(unfinished, ensure_ascii=False) + (
-                ". Continue working or honestly list them in remaining when calling task_done."
-            )
-        session.task_completed = True
-        final = args["summary"]
-        if args["remaining"]:
-            final += "\n\n" + "\n".join(f"- {item}" for item in args["remaining"])
-        await self._chunk(session.session_id, final)
-        return "[OK] Task finished."
-
-    async def _gate(self, session: Session, call: ToolCall, tool_call_id: str,
-                    kind: str) -> tuple[bool, str]:
-        """Decide whether the call may run, asking the user when required."""
-        command = str(call.arguments.get("command") or "")
-        tool = call.name
-
-        if tool.startswith("mcp__"):
-            available = session.mcp_hub.tools if session.mcp_hub else {}
-            metadata = available.get(tool)
-            if metadata is None:
-                return False, f"unknown MCP tool {tool!r}. Available: {', '.join(available)}"
-            if session.approval is ApprovalMode.READ_ONLY:
-                return (True, "") if metadata.read_only else (False, "read_only requires readOnlyHint=True")
-            if (session.approval is ApprovalMode.AUTO or metadata.read_only
-                    or tool in session.trusted):
-                return True, ""
-            return await self._ask_permission(session, call, tool_call_id, kind)
-
-        if tool not in TOOL_NAMES:
-            return False, (
-                f"unknown tool {tool!r}. Available: {', '.join(TOOL_NAMES)}"
-            )
-
-        if tool in {"read_file", "edit_file", "write_file", "list_files", "search_files", "glob_files"}:
-            path = str(call.arguments.get("path") or ".")
-            try:
-                resolve_in_workspace(
-                    session.cwd, path, allow_outside=self._config.allow_outside_cwd
-                )
-            except SandboxError as exc:
-                return False, str(exc)
-
-        if tool == "write_file":
-            if session.approval is ApprovalMode.READ_ONLY:
-                return False, describe_denial(
-                    tool, mode=session.approval, command=command, cwd=session.cwd,
-                    allow_outside=self._config.allow_outside_cwd,
-                )
-            raw_path = call.arguments.get("path")
-            if not isinstance(raw_path, str) or not raw_path.strip():
-                return False, "path must not be empty"
-            try:
-                target = resolve_in_workspace(
-                    session.cwd, raw_path, allow_outside=self._config.allow_outside_cwd,
-                )
-            except SandboxError as exc:
-                return False, str(exc)
-            if target.exists() and target.is_dir():
-                return False, f"{raw_path} is a directory"
-            if target.exists() and os.path.normcase(str(target)) not in session.read_files:
-                return False, "Use read_file on this file in the current session before overwriting it."
-
-        if tool == "web_fetch":
-            if session.approval is ApprovalMode.READ_ONLY:
-                return False, "read_only disables web_fetch"
-            try:
-                info = await asyncio.to_thread(inspect_url, str(call.arguments.get("url") or ""))
-            except (ValueError, OSError) as exc:
-                return False, str(exc)
-            if session.approval is ApprovalMode.AUTO:
-                if info.private:
-                    return False, private_address_reason(info)
-                return True, ""
-            if f"web_fetch:{info.host}" in session.trusted:
-                return True, ""
-            return await self._ask_permission(session, call, tool_call_id, kind)
-
-        policy = {"mode": session.approval, "command": command, "cwd": session.cwd,
-                  "allow_outside": self._config.allow_outside_cwd}
-        if session.approval is ApprovalMode.READ_ONLY and tool in {"edit_file", "write_file", "run_shell"}:
-            return False, describe_denial(tool, **policy)
-        if should_auto_approve(tool, **policy):
+    async def _gate(self, session: Session, call: ToolCall,
+                    tool_call_id: str) -> tuple[bool, str]:
+        """Every command needs the user, except in auto mode."""
+        if session.approval is ApprovalMode.READ_ONLY:
+            return False, "approval mode is read_only: bash is disabled for this session"
+        notice = global_env_mutation_reason(call.arguments["command"])
+        if session.approval is ApprovalMode.AUTO and not notice:
             return True, ""
-        global_reason = global_env_mutation_reason(command) if tool == "run_shell" and command else None
-        head = command_head(command) if tool == "run_shell" else None
-        trust_key = f"run_shell:{head}" if head else tool
-        if tool == "run_shell" and not head:
-            trust_key = ""
-        if not global_reason and trust_key in session.trusted:
-            return True, ""
-
-        return await self._ask_permission(session, call, tool_call_id, kind, notice=global_reason)
+        return await self._ask_permission(session, call, tool_call_id, notice=notice)
 
     async def _ask_permission(self, session: Session, call: ToolCall,
-                              tool_call_id: str, kind: str, *,
+                              tool_call_id: str, *,
                               notice: str | None = None) -> tuple[bool, str]:
-        """Raise ``session/request_permission`` and interpret the answer."""
-        label, _ = _describe_call(call)
-        options = [
-            acp.schema.PermissionOption(
-                option_id="allow_once", name="Allow", kind="allow_once"
-            ),
-            acp.schema.PermissionOption(
-                option_id="allow_always",
-                name="Allow for this session",
-                kind="allow_always",
-            ),
-            acp.schema.PermissionOption(
-                option_id="reject_once", name="Deny", kind="reject_once"
-            ),
-        ]
-
-        content = _preview_content(
-            call, cwd=session.cwd, allow_outside=self._config.allow_outside_cwd,
-        )
+        """Show the full command and wait for the user's answer."""
+        label, kind = _describe_call(call)
+        text = call.arguments["command"] + "\n\nIf allowed, the output is sent to muse.ai."
         if notice:
-            notice_block = acp.schema.ContentToolCallContent(
-                type="content",
-                content=acp.schema.TextContentBlock(
-                    type="text",
-                    text=f"Manual approval required (even in auto mode): {notice}",
-                ),
-            )
-            content = [notice_block, *(content or [])]
+            text += f"\nWarning: {notice}"
         try:
             response = await self._require_conn().request_permission(
                 session_id=session.session_id,
                 tool_call=acp.schema.ToolCallUpdate(
-                    tool_call_id=tool_call_id,
-                    title=label,
-                    kind=kind,
-                    status="pending",
-                    raw_input=call.arguments,
-                    content=content,
+                    tool_call_id=tool_call_id, title=label, kind=kind, status="pending",
+                    raw_input=call.arguments, content=_text_content(text),
                 ),
-                options=options,
+                options=[
+                    acp.schema.PermissionOption(
+                        option_id="allow_once", name="Allow", kind="allow_once"),
+                    acp.schema.PermissionOption(
+                        option_id="reject_once", name="Deny", kind="reject_once"),
+                ],
             )
         except Cancelled:
             return False, "the request was cancelled"
@@ -1682,28 +1164,9 @@ class MuseAIAgent(Agent):
             return False, f"could not obtain approval ({exc})"
 
         outcome = getattr(response, "outcome", None)
-        if outcome is None:
-            return False, "no approval outcome was returned"
-
-        if getattr(outcome, "outcome", None) == "selected":
-            option_id = getattr(outcome, "option_id", "")
-            if option_id in {"allow_once", "allow_always"}:
-                if option_id == "allow_always" and not notice:
-                    if call.name == "run_shell":
-                        head = command_head(str(call.arguments.get("command") or ""))
-                        if head:
-                            session.trusted.add(f"run_shell:{head}")
-                    elif call.name == "web_fetch":
-                        host = normalize_host(str(call.arguments.get("url") or ""))
-                        if host:
-                            session.trusted.add(f"web_fetch:{host}")
-                    else:
-                        session.trusted.add(call.name)
-                    log.info("session %s trusts tool %s for this session",
-                             session.session_id, call.name)
-                return True, ""
-            return False, "the user denied this call"
-
+        if (getattr(outcome, "outcome", None) == "selected"
+                and getattr(outcome, "option_id", "") == "allow_once"):
+            return True, ""
         return False, "the user denied this call"
 
     async def _maybe_slash(self, session: Session, text: str) -> bool | None:
@@ -1724,26 +1187,6 @@ class MuseAIAgent(Agent):
             await self._chunk(session.session_id, await self._status_text(session))
             return True
 
-        if command == "shells":
-            await self._chunk(session.session_id, self._shells_text(session))
-            return True
-
-        if command == "memory":
-            if argument == "reload":
-                session.instructions = collect_instructions(
-                    session.cwd, enabled=self._config.project_instructions)
-                session.applied_mode = None
-            lines = ["Project instructions (reloaded; applied on next message):" if argument == "reload"
-                     else "Loaded project instructions:"]
-            lines.extend(f"- {item.path}: {item.size} bytes" for item in session.instructions)
-            if session.client_instructions:
-                lines.append(f"- Client-provided instructions: "
-                             f"{len(session.client_instructions.encode('utf-8'))} bytes")
-            if len(lines) == 1:
-                lines.append("- none")
-            await self._chunk(session.session_id, "\n".join(lines))
-            return True
-
         if command == "sessions":
             records = self._store.list(session.cwd)[:10]
             lines = ["Recently saved sessions in this directory:"]
@@ -1762,17 +1205,13 @@ class MuseAIAgent(Agent):
         if command == "clear":
             await self._replace_thread(session)
             session.context_handoff = ""
-            session.history.clear()
-            session.plan.clear()
-            session.touched_files.clear()
             session.recent_calls.clear()
             session.first_user_request = ""
             session.latest_user_request = ""
             session.summary = ""
             if session.cancel.is_set():
                 raise Cancelled()
-            await self._update(session.session_id, acp.schema.AgentPlanUpdate(entries=[]))
-            await self._chunk(session.session_id, "Context and plan cleared; switched to a fresh thread.")
+            await self._chunk(session.session_id, "Context cleared; switched to a fresh thread.")
             return True
 
         if command == "mode":
@@ -1791,7 +1230,7 @@ class MuseAIAgent(Agent):
             await self._chunk(
                 session.session_id,
                 f"Switched to **{target}**. "
-                + ("Local tools are now available." if target == MODE_LOCAL
+                + ("Muse can now ask to run bash." if target == MODE_LOCAL
                    else "Local tools are disabled; the muse.ai cloud agent handles the work."),
             )
             return True
@@ -1830,7 +1269,6 @@ class MuseAIAgent(Agent):
             f"- approval: `{session.approval.value}`",
             f"- thread context: {context_usage}",
             f"- compactions: {session.compactions}",
-            "- project instructions: " + (", ".join(i.path for i in session.instructions) or "none"),
             f"- limits: rounds={self._config.max_tool_rounds}, "
             f"steps={self._config.max_tool_steps}, "
             f"shell_timeout={self._config.shell_timeout_sec}s",
@@ -1840,39 +1278,8 @@ class MuseAIAgent(Agent):
             f"- cwd: `{session.cwd}`",
             f"- scratch thread: `{session.thread_id}` (warm start: {session.warm})",
         ]
-        if session.mcp_hub is not None:
-            for server in session.mcp_hub.servers:
-                if server.connected:
-                    lines.append(f"- MCP `{server.name}`: connected, {server.tool_count} tools")
-                else:
-                    lines.append(f"- MCP `{server.name}`: failed - {server.error or 'disconnected'}")
-            lines.append(f"- MCP tools: {len(session.mcp_hub.tools)}")
         if status.vm_id:
             lines.append(f"- vm: `{status.vm_id}`")
-        lines.append(self._shells_text(session, running_only=True))
-        return "\n".join(lines)
-
-    def _shells_text(self, session: Session, *, running_only: bool = False) -> str:
-        shells = session.background_shells.list()
-        if running_only:
-            shells = [item for item in shells if item["status"] == "running"]
-            if not shells:
-                return "- background shells: none"
-            lines = ["- background shells:"]
-            lines.extend(
-                f"  - {item['shell_id']} | {item['command']} | {item['status']} | "
-                f"{item['duration_sec']:.1f}s | exit={item['exit_code']}"
-                for item in shells
-            )
-            return "\n".join(lines)
-        if not shells:
-            return "Background shells: none"
-        lines = ["Background shells:"]
-        lines.extend(
-            f"- {item['shell_id']} | {item['command']} | {item['status']} | "
-            f"{item['duration_sec']:.1f}s | exit={item['exit_code']}"
-            for item in shells
-        )
         return "\n".join(lines)
 
     # -- shutdown -----------------------------------------------------------
@@ -1887,12 +1294,6 @@ class MuseAIAgent(Agent):
             session.cancel.set()
             self._save_session(session)
             self._owned_threads.add(session.thread_id)
-        await asyncio.gather(*(asyncio.to_thread(session.background_shells.close)
-                               for session in self._sessions.values()))
-        await asyncio.gather(*(
-            session.mcp_hub.aclose() for session in self._sessions.values()
-            if session.mcp_hub is not None
-        ))
         self._sessions.clear()
 
         tasks = list(self._background)
@@ -1929,403 +1330,67 @@ class MuseAIAgent(Agent):
 # --------------------------------------------------------------------------- #
 
 
-_STANDARD_SESSION_KWARGS = frozenset({"additional_directories", "config_options"})
-_SECRET_META_KEY_RE = re.compile(r"(?:token|secret|key|password|auth)", re.IGNORECASE)
-_SESSION_REF_KEY_RE = re.compile(r"(?:session|conversation)", re.IGNORECASE)
-_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
-
-
-def _extract_request_meta(kwargs: dict) -> dict:
-    return {
-        key: value
-        for key, value in kwargs.items()
-        if not (key in _STANDARD_SESSION_KWARGS and value is None)
-    }
-
-
-def _sanitize_meta(value, *, depth: int = 0):
-    if depth >= 6:
-        return repr(value)
-    if isinstance(value, dict):
-        cleaned = {}
-        for key, item in value.items():
-            key_str = str(key)
-            cleaned[key_str] = (
-                "***" if _SECRET_META_KEY_RE.search(key_str)
-                else _sanitize_meta(item, depth=depth + 1)
-            )
-        return cleaned
-    if isinstance(value, (list, tuple)):
-        return [_sanitize_meta(item, depth=depth + 1) for item in value]
-    if isinstance(value, (str, int, float, bool)) or value is None:
-        return value
-    return repr(value)
-
-
-def _format_meta_for_log(meta: dict, limit_bytes: int = 2048) -> str:
-    text = json.dumps(_sanitize_meta(meta), ensure_ascii=False, sort_keys=True, default=str)
-    raw = text.encode("utf-8")
-    if len(raw) <= limit_bytes:
-        return text
-    suffix = "...(truncated)"
-    budget = max(0, limit_bytes - len(suffix.encode("utf-8")))
-    return raw[:budget].decode("utf-8", errors="ignore") + suffix
-
-
-def _find_client_session_ref(meta: dict) -> str:
-    matches: list[tuple[str, str]] = []
-
-    def visit(mapping: dict, *, depth: int, skip_keys: frozenset[str] = frozenset()) -> None:
-        if depth > 4:
-            return
-        nested: list[dict] = []
-        for raw_key, value in mapping.items():
-            key = str(raw_key)
-            if key in skip_keys or _SECRET_META_KEY_RE.search(key):
-                continue
-            if isinstance(value, dict):
-                nested.append(value)
-                continue
-            if not _SESSION_REF_KEY_RE.search(key):
-                continue
-            if type(value) is int and value >= 0:
-                numeric = str(value)
-            elif isinstance(value, str) and _ASCII_DIGITS_RE.fullmatch(value.strip()):
-                numeric = value.strip()
-            else:
-                continue
-            clean_key = re.sub(r"[\r\n]+", " ", key).strip()
-            if clean_key:
-                matches.append((clean_key, numeric))
-        for child in nested:
-            visit(child, depth=depth + 1)
-
-    for container_key in ("_meta", "field_meta"):
-        container = meta.get(container_key)
-        if isinstance(container, dict):
-            visit(container, depth=0)
-    visit(meta, depth=0, skip_keys=frozenset({"_meta", "field_meta", *_STANDARD_SESSION_KWARGS}))
-    if not matches:
-        return ""
-    for key, value in matches:
-        if "id" in key.lower():
-            return f"{key}={value}"
-    key, value = matches[0]
-    return f"{key}={value}"
-
-
 def _short_time() -> str:
     import time
 
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _should_auto_nudge(reply: str) -> bool:
-    text = reply.strip()
-    if not text or len(text) > 260 or len(text.splitlines()) > 3:
-        return False
-
-    # Questions take precedence over every intention pattern.
-    if "?" in text or "？" in text:
-        return False
-
-    folded = text.casefold().replace("’", "'")
-
-    # Completion claims take precedence over prospective action words.
-    if any(signal in folded for signal in (
-        "已完成", "全部通过", "已经完成", "任务完成", "完成了",
-        "已修复", "已经修复", "修复了", "已验证", "已实现", "实现了",
-        "已添加", "已新增", "已补上", "测试通过", "测试均通过", "验证通过",
-        "修复完成", "验证完成", "实现完成", "重构完成",
-    )):
-        return False
-
-    if re.search(
-        r"\b(?:done|completed|finished)\b"
-        r"|\ball\s+tests\s+(?:pass|passed|are\s+passing)\b"
-        r"|\b(?:i|we)\s+(?:(?:have|has)\s+)?"
-        r"(?:fixed|implemented|verified|added|resolved|updated|checked|ran|read)\b"
-        r"|\b(?:the\s+)?(?:bug|issue|fix|feature|task|changes?)\s+"
-        r"(?:is|are|has\s+been|have\s+been)\s+"
-        r"(?:fixed|implemented|verified|resolved|complete|ready)\b",
-        folded,
-    ):
-        return False
-
-    # Recover the observed tool-denial hallucination only when accompanied
-    # by an explicit promise to work through the local filesystem.
-    if (
-        re.search(
-            r"\b(?:acp tool tag|local tools?)\s+"
-            r"(?:is|are)(?:n't| not)\s+available\b",
-            folded,
-        )
-        and re.search(
-            r"\bso\s+i(?: will|'ll)\s+work\s+through\b",
-            folded,
-        )
-    ):
-        return True
-
-    verbs = (
-        r"(?:reproduce|reproducing|inspect|inspecting|fix|fixing|read|reading"
-        r"|check|checking|run|running|start|starting|verify|verifying|edit|editing"
-        r"|look|looking|examine|examining|explore|exploring|search|searching"
-        r"|analyze|analyzing|locate|locating|trace|tracing|review|reviewing"
-        r"|investigate|investigating|debug|debugging|implement|implementing)"
-    )
-    chinese_verbs = (
-        r"(?:复现|查看|梳理|检查|修复|定位|阅读|遍历|排查|验证|补上"
-        r"|新增|添加|运行|执行|分析|确认|核对|审查|重构)"
-    )
-
-    # A gerund can be the subject of an ordinary factual explanation.
-    if re.match(
-        verbs
-        + r"\s+(?:(?:the|a|an)\s+)?"
-        r"(?:tests?|code|files?|commands?|checks?|bugs?|errors?)\s+"
-        r"(?:is|are|means|refers\s+to)\b",
-        folded,
-    ):
-        return False
-
-    if re.match(
-        chinese_verbs + r"[^。！？\n]*(?:是指|意味着|用于|用来|可以帮助)",
-        text,
-    ):
-        return False
-
-    if re.match(
-        r"^(?:(?:first|next|now)[,:]?\s+)?"
-        r"(?:(?:let me|i will|i'll|i am going to|i'm going to|i am|i'm)\s+)?"
-        r"(?:(?:first|now)\s+)?"
-        + verbs
-        + r"\b",
-        folded,
-    ):
-        return True
-
-    if re.match(
-        r"^(?:我(?:会|将|要)?\s*)?"
-        r"(?:(?:首先|接下来|然后|现在|正在|准备|先)\s*)?"
-        + chinese_verbs,
-        text,
-    ):
-        return True
-
-    prefixed_chinese_verbs = (
-        r"(?:看看?(?!来|似|起|过|到|法)"
-        r"|读取?(?!过|了|完|到)"
-        r"|制定(?!过|了|完|好)"
-        r"|编写(?!过|了|完|好)"
-        r"|写(?!过|了|完|好|着)"
-        r"|实现(?!过|了|完)"
-        r"|开始(?!过|了|于)"
-        r"|动手(?!过|了))"
-    )
-    if re.match(
-        r"^(?:(?:我\s*)?(?:首先|接下来|然后|现在|正在|准备|先)"
-        r"|我(?:会|将|要))\s*"
-        + prefixed_chinese_verbs,
-        text,
-    ):
-        return True
-
-    # Preserve the existing continuation and punctuation test cases without
-    # treating every colon or ellipsis as an intention.
-    return (
-        text.startswith("接下来")
-        or (
-            text.startswith(("准备开始", "正在处理"))
-            and text.endswith((":", "：", "...", "…"))
-        )
-    )
+def _flatten_prompt(prompt: list) -> str:
+    """Text the user wrote or attached. Links are named, never opened."""
+    if isinstance(prompt, str):
+        return prompt
+    chunks = []
+    for block in prompt or []:
+        kind = getattr(block, "type", None) or (block.get("type") if isinstance(block, dict) else None)
+        if kind == "text":
+            chunks.append(_field(block, "text"))
+        elif kind == "resource":
+            resource = _field(block, "resource")
+            text, name = _field(resource, "text"), _uri_name(_field(resource, "uri"))
+            chunks.append(
+                f"[attached: {name}]\n{bounded_text(text, 65536)}\n[end of {name}]" if text
+                else f"[attached binary file, not shared: {name}]"
+            )
+        elif kind == "resource_link":
+            name = _field(block, "name") or _field(block, "uri")
+            chunks.append(f"[file mentioned, contents not shared: {_uri_name(name)}]")
+        else:
+            chunks.append(f"[{kind} attachment not supported by this adapter]")
+    return "\n\n".join(chunks)
 
 
-_PROMISE_RE = re.compile(
-    r"\b(?:i'll|i will|i'm (?:going to|about to|on it)|i am going to|let me|let's|on it"
-    r"|working on|will do|right away|one moment|just a moment|hang on|hold on"
-    r"|(?:sure|okay|ok|got it|understood|certainly|absolutely)(?=[\s,.!-]))"
-    r"|\b(?:first|next|now),? i\b"
-    r"|马上|稍等|接下来|这就|正在|准备|开始|让我|好的|明白|收到|我(?:会|将|来|先|要|去)|先(?:查|看|读|检)"
-    r"|[:：]\s*$",
-    re.IGNORECASE,
-)
+def _field(value, name: str):
+    found = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+    return "" if found is None else found
 
 
-def _promises_action(reply: str) -> bool:
-    """True when a tool-free reply may announce work, or is cut off at a colon."""
-    return _PROMISE_RE.search(reply.replace("\u2019", "'")) is not None
-
-
-def _is_completion_probe_done(text: str) -> bool:
-    cleaned = re.sub(r"\s+", "", text).strip("`.\u3002")
-    return cleaned.upper() == "DONE"
-
-
-def _flatten_prompt(prompt: list, session: Session | None = None, *,
-                    allow_outside_cwd: bool = False) -> str:
-    return flatten_prompt(prompt, session, allow_outside_cwd=allow_outside_cwd)
+def _uri_name(uri) -> str:
+    """Last path component only, so local folder names are not sent upstream."""
+    return re.split(r"[\\/]", unquote(str(uri)).rstrip("/\\"))[-1] or "file"
 
 
 def _describe_call(call: ToolCall) -> tuple[str, str]:
     """(human title, ACP kind) for a tool call."""
-    args = call.arguments
-    if call.name.startswith("mcp__"):
-        return f"MCP: {call.name}", "other"
-    if call.name == "list_files":
-        return f"List {args.get('path', '.')}", "read"
-    if call.name == "read_file":
-        return f"Read {args.get('path', '?')}", "read"
-    if call.name == "search_files":
-        return f"Search {args.get('path') or '.'}", "search"
-    if call.name == "glob_files":
-        return f"Glob {args.get('pattern', '*')}", "search"
-    if call.name == "write_file":
-        return f"Write {args.get('path', '?')}", "edit"
-    if call.name == "web_fetch":
-        return f"Fetch {args.get('url', '?')}", "fetch"
-    if call.name == "shell_output":
-        return f"Read shell {args.get('shell_id', '?')}", "read"
-    if call.name == "kill_shell":
-        return f"Kill shell {args.get('shell_id', '?')}", "execute"
-    if call.name == "edit_file":
-        path = args.get("path", "?")
-        verb = "Create" if args.get("create_if_missing") and not args.get("old_text") else "Edit"
-        return f"{verb} {path}", "edit"
-    if call.name == "run_shell":
-        command = str(args.get("command", "")).strip()
-        preview = command if len(command) <= 60 else command[:57] + "..."
-        return f"Run: {preview}", "execute"
-    return f"{call.name}", "other"
+    command = " ".join(str(call.arguments.get("command") or "").split())
+    preview = command if len(command) <= 60 else command[:57] + "..."
+    return (f"bash: {preview}" if call.name == TOOL_NAME else call.name), "execute"
 
 
-def _preview_content(call: ToolCall, *, cwd: str | None = None,
-                     allow_outside: bool = False) -> list | None:
-    """Rich content for the approval dialog: a diff for edits, else the args."""
-    if call.name == "write_file":
-        path = str(call.arguments.get("path", "?"))
-        before = ""
-        if cwd:
-            try:
-                target = resolve_in_workspace(cwd, path, allow_outside=allow_outside)
-                if target.is_file():
-                    before = target.read_text(encoding="utf-8", errors="replace")
-            except (SandboxError, OSError):
-                before = ""
-        return [acp.schema.FileEditToolCallContent(
-            type="diff", path=path, old_text=before or None,
-            new_text=str(call.arguments.get("content") or ""))]
-    if call.name == "edit_file":
-        path = str(call.arguments.get("path", "?"))
-        edits = call.arguments.get("edits")
-        if isinstance(edits, list):
-            if edits and all(
-                isinstance(edit, dict)
-                and isinstance(edit.get("old_text"), str)
-                and isinstance(edit.get("new_text"), str)
-                for edit in edits
-            ):
-                return [
-                    acp.schema.FileEditToolCallContent(
-                        type="diff",
-                        path=path,
-                        old_text=edit["old_text"] or None,
-                        new_text=edit["new_text"],
-                    )
-                    for edit in edits
-                ]
-            return [
-                acp.schema.ContentToolCallContent(
-                    type="content",
-                    content=acp.schema.TextContentBlock(
-                        type="text",
-                        text=json.dumps(call.arguments, ensure_ascii=False),
-                    ),
-                )
-            ]
-        old_text = str(call.arguments.get("old_text") or "")
-        new_text = str(call.arguments.get("new_text") or "")
-        return [
-            acp.schema.FileEditToolCallContent(
-                type="diff",
-                path=path,
-                old_text=old_text or None,
-                new_text=new_text,
-            )
-        ]
-    pretty = ", ".join(f"{key}={value!r}" for key, value in call.arguments.items())
-    return [
-        acp.schema.ContentToolCallContent(
-            type="content",
-            content=acp.schema.TextContentBlock(type="text", text=pretty or "(no arguments)"),
-        )
-    ]
-
-
-def _content_for(call: ToolCall, result) -> list | None:
-    """Completion content: a diff for edits, else the (truncated) output."""
-    if call.name in {"edit_file", "write_file"} and result.diff:
-        before = result.meta.get(
-            "before", str(call.arguments.get("old_text") or "")
-        )
-        after = result.meta.get(
-            "after",
-            str(call.arguments.get("new_text") or call.arguments.get("content") or ""),
-        )
-        return [
-            acp.schema.FileEditToolCallContent(
-                type="diff",
-                path=str(call.arguments.get("path", "?")),
-                old_text=str(before) or None,
-                new_text=str(after),
-            )
-        ]
-    text = result.output
-    if len(text) > 8000:
-        text = text[:4000] + "\n\n... [truncated] ...\n\n" + text[-4000:]
-    return [
-        acp.schema.ContentToolCallContent(
-            type="content",
-            content=acp.schema.TextContentBlock(type="text", text=text),
-        )
-    ]
-
-
-def _fenced_diff(diff: str) -> str:
-    return f"\n\n```diff\n{diff.rstrip()}\n```\n"
+def _text_content(text: str) -> list:
+    return [acp.schema.ContentToolCallContent(
+        type="content", content=acp.schema.TextContentBlock(type="text", text=text))]
 
 
 def _help_text() -> str:
-    lines = ["**museai-acp commands**", ""]
-    for name, description in SLASH_COMMANDS:
-        lines.append(f"- `/{name}` — {description}")
-    lines.extend(
-        [
-            "",
-            "Modes: `local_coding` uses local adapter tools in your workspace; "
-            "`cloud_muse` passes everything to the muse.ai cloud agent.",
-            "- `list_files`: list the workspace directory tree.",
-            "- `read_file`: read numbered file lines.",
-            "- `search_files`: search workspace text or regular expressions.",
-            "- `edit_file`: apply exact replacements or atomic multi-hunk edits; "
-            "whole-file replacement requires overwrite=true.",
-            "- `run_shell`: run workspace commands with streaming progress.",
-            "- `glob_files`: find paths by glob, newest first.",
-            "- `write_file`: create or replace a file after reading existing content.",
-            "- `shell_output`: read incremental output and status of a background shell.",
-            "- `kill_shell`: stop a background shell process tree.",
-            "- `web_fetch`: fetch HTTP(S) text with host approval in ask mode.",
-            "Approval: `ask` prompts for writes and general shell commands, "
-            "`read_only` refuses them, `auto` allows everything.",
-        ]
-    )
+    lines = ["museai-acp commands", ""]
+    lines.extend(f"- `/{name}`: {description}" for name, description in SLASH_COMMANDS)
+    lines.extend([
+        "",
+        "`local_coding` gives Muse one local tool, bash. `cloud_muse` gives it none.",
+        "Approval: `ask` prompts for every command, `read_only` refuses them all, "
+        "`auto` runs them without asking.",
+    ])
     return "\n".join(lines)
 
 
-def _is_user_question(reply: str) -> bool:
-    """保守识别等待用户回答的文本。"""
-    return reply.endswith(("?", "？")) or bool(re.search(
-        r"(?:请(?:您)?(?:确认|选择|决定)|需要你(?:确认|选择)|please (?:confirm|choose)|which option)",
-        reply, re.IGNORECASE,
-    ))

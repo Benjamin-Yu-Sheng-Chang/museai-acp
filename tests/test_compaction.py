@@ -154,11 +154,11 @@ async def test_tool_result_truncated_before_upstream(setup_agent, tmp_path):
     agent, upstream, session, _ = setup_agent
     agent._config.max_tool_result_chars = 500
     (tmp_path / "large.txt").write_text("HEAD" + "x" * 5000 + "TAIL", encoding="utf-8")
-    upstream.replies = [tool("read_file", path="large.txt"), "结果已读取。"]
+    upstream.replies = [tool("bash", command="cat large.txt"), "结果已读取。"]
     await ask(agent, session, "读取文件")
     sent = upstream.messages[1][1]
     assert "HEAD" in sent and "TAIL" in sent
-    assert "truncated" in sent and "read_file" in sent and "search_files" in sent
+    assert "truncated" in sent
     assert "x" * 1000 not in sent
 
 
@@ -167,7 +167,7 @@ async def test_auto_compact_handoff_and_hidden_summary(setup_agent, tmp_path):
     agent._config.compact_threshold_chars = 1000
     (tmp_path / "input.txt").write_text("ORIGINAL_TOOL_RESULT", encoding="utf-8")
     old = session.thread_id
-    upstream.replies = [tool("read_file", path="input.txt"), "任务完成。"]
+    upstream.replies = [tool("bash", command="cat input.txt"), "任务完成。"]
     await ask(agent, session, "检查输入")
     assert upstream.messages[1][0] == old
     assert "[HANDOFF SUMMARY REQUEST]" in upstream.messages[1][1]
@@ -175,7 +175,7 @@ async def test_auto_compact_handoff_and_hidden_summary(setup_agent, tmp_path):
     assert new_id != old
     assert "[CONTEXT HANDOFF]" in sent and SUMMARY in sent
     assert "ORIGINAL_TOOL_RESULT" in sent and "User request:" in sent
-    assert "<muse_tool" in sent and "Approval" in sent
+    assert "<muse_tool" in sent and "approval policy" in sent
     await asyncio.gather(*list(agent._background))
     assert old not in upstream._threads
     assert "Context compacted" in visible(updates)
@@ -189,20 +189,18 @@ async def test_summary_fallback_preserves_local_state(setup_agent, summary):
     agent, upstream, session, _ = setup_agent
     upstream.summary = summary
     await ask(agent, session, "原始请求：实现可靠压缩")
-    session.plan = [{"text": "执行验证", "status": "pending"}]
-    session.touched_files.add("src/changed.py")
     await ask(agent, session, "最近要求：保留协议")
     await ask(agent, session, "/compact")
     await ask(agent, session, "继续")
     sent = upstream.messages[-1][1]
-    for value in ("原始请求：实现可靠压缩", "最近要求：保留协议", "执行验证", "src/changed.py"):
+    for value in ("原始请求：实现可靠压缩", "最近要求：保留协议"):
         assert value in sent
 
 
 async def test_turn_compaction_cap_and_disabled_threshold(setup_agent, caplog):
     agent, upstream, session, _ = setup_agent
     agent._config.compact_threshold_chars = 1
-    upstream.replies = [tool("list_files") for _ in range(6)] + ["任务已完成。"]
+    upstream.replies = [tool("bash", command="true") for _ in range(6)] + ["任务已完成。"]
     await ask(agent, session, "开始")
     assert session.compactions == 3
     assert "compaction limit" in caplog.text
@@ -254,19 +252,16 @@ async def test_slash_clear_status_and_manual_handoff(setup_agent):
     await ask(agent, session, "/status")
     status = visible(updates)
     assert "240000" in status and "%" in status and "compactions: 1" in status
-    session.plan = [{"text": "遗留计划", "status": "pending"}]
-    session.touched_files.add("old.py")
     old = session.thread_id
     await ask(agent, session, "/clear")
     assert session.thread_id != old
-    assert not session.history and not session.plan and not session.touched_files
     assert session.thread_chars == 0 and session.applied_mode is None
     await ask(agent, session, "新目标")
     assert "[CONTEXT HANDOFF]" not in upstream.messages[-1][1]
     assert "User request:" in upstream.messages[-1][1]
 
 
-async def test_cloud_compaction_and_history_bound(setup_agent):
+async def test_cloud_compaction(setup_agent):
     agent, upstream, session, _ = setup_agent
     session.mode = "cloud_muse"
     await ask(agent, session, "云端原始目标")
@@ -275,23 +270,19 @@ async def test_cloud_compaction_and_history_bound(setup_agent):
     assert session.compactions == 1
     assert "[CONTEXT HANDOFF]" in upstream.messages[-1][1]
     agent._config.compact_threshold_chars = 0
-    for _ in range(30):
-        await ask(agent, session, "再次继续")
-    assert len(session.history) == 40
+    await ask(agent, session, "再次继续")
+    assert session.compactions == 1
     assert session.first_user_request == "云端原始目标"
 
 
-async def test_successful_edit_and_recent_calls_tracked(setup_agent):
+async def test_recent_commands_survive_fallback_summary(setup_agent):
     agent, upstream, session, _ = setup_agent
-    upstream.replies = [tool("edit_file", path="new.py", new_text="pass\n",
-                             create_if_missing=True), "文件已创建。"]
+    upstream.replies = [tool("bash", command="touch new.py"), "文件已创建。"]
     await ask(agent, session, "创建文件")
-    assert "new.py" in session.touched_files
     upstream.summary = "short"
     await ask(agent, session, "/compact")
     await ask(agent, session, "继续")
-    assert "edit_file" in upstream.messages[-1][1]
-    assert "new.py" in upstream.messages[-1][1]
+    assert "touch new.py" in upstream.messages[-1][1]
 
 
 async def test_summary_tool_blocks_removed_and_length_bounded(setup_agent):
@@ -411,20 +402,6 @@ async def test_summary_timeout_uses_fallback(setup_agent):
     assert "需要保留的目标" in upstream.messages[-1][1]
 
 
-async def test_new_thread_reinjects_mcp_protocol(setup_agent):
-    agent, upstream, session, _ = setup_agent
-    from museai_acp.mcp_hub import McpTool
-
-    session.mcp_hub._tools["mcp__fake__echo"] = McpTool(
-        "mcp__fake__echo", "fake", "echo", "回显文本", '{"type":"object"}', True, "fake",
-    )
-    await ask(agent, session, "首次任务")
-    await ask(agent, session, "/compact")
-    await ask(agent, session, "继续")
-    assert "MCP tools from the client" in upstream.messages[-1][1]
-    assert "mcp__fake__echo" in upstream.messages[-1][1]
-
-
 async def test_compaction_does_not_wait_for_old_thread_delete(setup_agent, monkeypatch):
     agent, upstream, session, _ = setup_agent
     old = session.thread_id
@@ -520,10 +497,11 @@ async def test_huge_tool_batch_fits_transport_limit_without_needless_compaction(
     """Real-model regression: 20 reads in one batch overflowed the 64 KiB Noise frame."""
     agent, upstream, session, _ = setup_agent
     agent._config.compact_threshold_chars = 60000
+    agent._config.max_calls_per_round = 20
     calls = []
     for i in range(20):
         (tmp_path / f"m{i}.py").write_text(f"# module {i}\n" + "中文注释 code line\n" * 600, encoding="utf-8")
-        calls.append(tool("read_file", path=f"m{i}.py"))
+        calls.append(tool("bash", command=f"cat m{i}.py"))
     upstream.replies = ["".join(calls), "迁移完成。"]
     await ask(agent, session, "读取全部模块")
     sizes = [len(text.encode("utf-8")) for _, text in upstream.messages]
@@ -536,10 +514,10 @@ async def test_huge_tool_batch_fits_transport_limit_without_needless_compaction(
 async def test_identical_calls_in_one_batch_run_once(setup_agent, tmp_path):
     agent, upstream, session, _ = setup_agent
     (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
-    edit = tool("edit_file", path="a.py", old_text="x = 1", new_text="x = 2")
+    edit = tool("bash", command="echo 'y = 2' >> a.py")
     upstream.replies = [edit + "\n\n" + edit, "完成。"]
     await ask(agent, session, "改一下")
-    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == "x = 1\ny = 2\n"
     assert upstream.messages[1][1].count("[OK]") == 1
     assert "[ERROR]" not in upstream.messages[1][1]
 

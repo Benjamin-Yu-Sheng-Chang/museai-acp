@@ -14,14 +14,12 @@ def test_restart_resume_over_stdio(tmp_path):
     (tmp_path / "CLAUDE.md").write_text("PERSISTED_PROJECT_RULE", encoding="utf-8")
     env = {"LONG_TASK_TRACE": str(trace), "RESUME_THREADS": str(threads),
            "MUSEAI_WARM_POOL_SIZE": "0", "MUSEAI_APPROVAL_MODE": "auto"}
-    replies = [tool("update_plan", items=[{"text": "REMAINING_STEP", "status": "pending"}])
-               + tool("list_files"), "FIRST_VISIBLE: choose?", "SECOND_VISIBLE: choose?"]
+    replies = [tool("bash", command="echo ran"), "FIRST_VISIBLE: choose?", "SECOND_VISIBLE: choose?"]
     env["LONG_TASK_REPLIES"] = json.dumps(replies)
     client = AcpClient([sys.executable, str(fixture)], cwd=tmp_path, env=env)
     try:
         client.initialize()
-        response = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": [],
-            "systemPrompt": {"mode": "append", "content": [{"type": "text", "text": "CLIENT_RULE"}]}})
+        response = client.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
         sid = response["result"]["sessionId"]
         assert client.prompt(sid, "FIRST_USER")["result"]["stopReason"] == "end_turn"
         assert client.prompt(sid, "SECOND_USER")["result"]["stopReason"] == "end_turn"
@@ -42,15 +40,14 @@ def test_restart_resume_over_stdio(tmp_path):
                  if session_update_kind(n) == "user_message_chunk"]
         assert users == ["FIRST_USER", "SECOND_USER"]
         assert "FIRST_VISIBLE" in collect_text(updates) and "SECOND_VISIBLE" in collect_text(updates)
-        plans = [n["params"]["update"] for n in updates if session_update_kind(n) == "plan"]
-        assert plans[0]["entries"][0]["content"] == "REMAINING_STEP"
         assert resumed.request("session/list", {"cwd": str(tmp_path)})["result"]["sessions"][0]["sessionId"] == sid
         assert "error" in resumed.request("session/load", {"cwd": str(tmp_path), "sessionId": "missing", "mcpServers": []})
         assert "error" not in resumed.prompt(sid, "CONTINUE_USER")
         messages = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
         first = messages[previous_messages]
-        for expected in ("PERSISTED_PROJECT_RULE", "CLIENT_RULE", "[CONTEXT HANDOFF]", "REMAINING_STEP", "FIRST_USER", "SECOND_VISIBLE", "## Approval", "User request:"):
+        for expected in ("[CONTEXT HANDOFF]", "FIRST_USER", "SECOND_VISIBLE", "approval policy", "User request:"):
             assert expected in first
+        assert "PERSISTED_PROJECT_RULE" not in first and str(tmp_path) not in first
         new_threads = [json.loads(line) for line in threads.read_text().splitlines()]
         assert new_threads[-1] not in previous_threads
     finally:

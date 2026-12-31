@@ -1,10 +1,9 @@
-"""Plain-text output, widget removal, and the cheaper probe / pool / prune paths."""
+"""Plain-text output, widget removal, and the cheaper pool / prune paths."""
 
 import time
 
 import pytest
 
-from museai_acp.acp_server import _promises_action
 from museai_acp.prompts import PLAIN_TEXT_RULES, build_system_prompt
 from museai_acp.session_store import SessionStore
 from museai_acp.thread_pool import WarmThreadPool
@@ -17,7 +16,7 @@ MARKER = "[[hatch_widget:widget-0e47b30ea6c9]]"
 
 @pytest.mark.parametrize("mode", ["local_coding", "cloud_muse"])
 def test_both_modes_ask_for_plain_text(mode):
-    assert PLAIN_TEXT_RULES in build_system_prompt(mode, "ask", "/tmp")
+    assert PLAIN_TEXT_RULES in build_system_prompt(mode, "ask")
 
 
 @pytest.mark.parametrize("size", [1, 2, 3, 7, 1000])
@@ -58,16 +57,6 @@ async def test_plain_answer_costs_one_upstream_turn(agent_setup):  # noqa: F811
     assert len(upstream.sent) == 1
 
 
-@pytest.mark.parametrize(("reply", "expected"), [
-    ("I\u2019ll take care of that.", True),
-    ("Got it.", True),
-    ("Okay, one moment.", True),
-    ("The answer is:", True),
-    ("2 + 2 is 4.", False),
-    ("Once that is done, I can search Marketplace.", False),
-])
-def test_promise_detection(reply, expected):
-    assert _promises_action(reply) is expected
 
 
 def test_prune_only_runs_for_new_sessions(tmp_path, monkeypatch):

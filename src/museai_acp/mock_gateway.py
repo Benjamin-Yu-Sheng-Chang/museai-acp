@@ -6,10 +6,8 @@ permission prompts, cancellation — with no muse.ai account and no network.
 It is a deterministic scripted agent, not a language model. On a coding-looking
 request it walks the same path a real agent would:
 
-    1. stream a short plan, then ``<muse_tool name="list_files">``
-    2. after the listing comes back, ``<muse_tool name="edit_file">`` for demo.py
-    3. after the write is approved, ``<muse_tool name="run_shell">`` to run it
-    4. summarise what happened and finish
+    1. ask to run one bash command
+    2. report the result, or accept the denial
 
 Anything else gets a short canned answer, so `--mock` is safe to leave running
 in a UI without pretending to be intelligent.
@@ -36,7 +34,7 @@ _CODING_HINTS = re.compile(
     re.IGNORECASE,
 )
 
-_DEMO_SOURCE = "print('hello museai-acp')\n"
+_DEMO_CALL = '<muse_tool name="bash">{"command": "echo hello museai-acp"}</muse_tool>'
 
 
 @dataclass(slots=True)
@@ -161,7 +159,7 @@ class MockUpstream:
         stripped = user_text.strip()
 
         # A tool-result round trip: the adapter sends results back as a user turn.
-        if stripped.startswith("Tool results from the local machine"):
+        if stripped.startswith("Results of your bash commands"):
             return self._after_tool_results(thread, stripped)
 
         slash = self._slash_response(stripped)
@@ -173,98 +171,18 @@ class MockUpstream:
             return (
                 "This is **museai-acp** running against its offline mock upstream, "
                 "so there is no language model behind me.\n\n"
-                "I can still rehearse the full local tool loop. Ask me something "
-                "like:\n\n"
-                "> 检查当前目录并新建 demo.py 打印 hello museai-acp，然后运行它\n\n"
-                "and you will see streaming text, tool-call cards, and a permission "
-                "prompt for the file write."
+                "Ask me to run something to rehearse the bash approval prompt."
             )
 
-        if thread.step == 0:
-            thread.step = 1
-            thread.scripted = True
-            return (
-                "I'll do this in three steps: list the directory, create `demo.py`, "
-                "then run it.\n\n"
-                "First, the current directory:\n\n"
-                '<muse_tool name="list_files">{"path": ".", "max_depth": 2}</muse_tool>'
-            )
-
-        # The script advanced but we got a fresh user prompt: restart it.
-        thread.step = 1
         thread.scripted = True
-        return (
-            "Starting over. Listing the directory first:\n\n"
-            '<muse_tool name="list_files">{"path": ".", "max_depth": 2}</muse_tool>'
-        )
+        return "Running one command:\n\n" + _DEMO_CALL
 
-    def _after_tool_results(self, thread: _Thread, results: str) -> str:
-        denied = "denied" in results.lower() or "[error]" in results.lower()
-        failed = results.count("[ERROR]")
-
-        if thread.step == 1:
-            if failed:
-                thread.step = 0
-                return (
-                    "I could not list the directory, so I will stop here rather than "
-                    "guess at the layout. Nothing was written.\n\n"
-                    f"```\n{_first_lines(results, 12)}\n```"
-                )
-            thread.step = 2
-            return (
-                "Directory listed. Now creating `demo.py`:\n\n"
-                '<muse_tool name="edit_file">'
-                '{"path": "demo.py", "old_text": "", "new_text": '
-                f'"{_json_escape(_DEMO_SOURCE)}", "create_if_missing": true}}'
-                "</muse_tool>"
-            )
-
-        if thread.step == 2:
-            if denied:
-                thread.step = 0
-                return (
-                    "Understood — you denied the write, so `demo.py` was not created "
-                    "and I have not run anything. Tell me if you want a different "
-                    "path or content."
-                )
-            if failed:
-                thread.step = 0
-                return (
-                    "Writing `demo.py` failed, so there is nothing to run yet:\n\n"
-                    f"```\n{_first_lines(results, 12)}\n```"
-                )
-            thread.step = 3
-            return (
-                "`demo.py` is written. Running it to verify:\n\n"
-                '<muse_tool name="run_shell">'
-                '{"command": "python demo.py", "timeout_sec": 30}'
-                "</muse_tool>"
-            )
-
-        if thread.step == 3:
-            thread.step = 0
-            if denied:
-                return (
-                    "You denied the command, so I did not execute `demo.py`. The file "
-                    "is still on disk — run `python demo.py` yourself whenever you like."
-                )
-            if failed:
-                return (
-                    "The script was created but running it failed:\n\n"
-                    f"```\n{_first_lines(results, 12)}\n```\n\n"
-                    "Most likely the interpreter is not named `python` on PATH."
-                )
-            return (
-                "Done.\n\n"
-                "1. Listed the working directory.\n"
-                "2. Created `demo.py` with `print('hello museai-acp')`.\n"
-                "3. Ran it successfully — output should read `hello museai-acp`.\n\n"
-                "This whole exchange was served by the offline mock upstream, so no "
-                "muse.ai quota was used."
-            )
-
-        thread.step = 0
-        return "The tool loop finished. Ask for something else whenever you like."
+    def _after_tool_results(self, _thread: _Thread, results: str) -> str:
+        if "denied" in results.lower():
+            return "Understood, you denied the command, so nothing was run."
+        if "[ERROR]" in results:
+            return "The command failed:\n\n" + _first_lines(results, 12)
+        return "Done. The command ran. No muse.ai quota was used."
 
     @staticmethod
     def _slash_response(text: str) -> str | None:
@@ -291,12 +209,3 @@ def _first_lines(text: str, count: int) -> str:
     lines = text.splitlines()
     head = "\n".join(lines[:count])
     return head + ("\n..." if len(lines) > count else "")
-
-
-def _json_escape(value: str) -> str:
-    """Escape a string for embedding inside our own XML/JSON demo payload."""
-    import json
-
-    # json.dumps gives us the inner escaping; strip the surrounding quotes
-    # because we place the value inside an already-quoted JSON string.
-    return json.dumps(value)[1:-1]

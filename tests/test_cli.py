@@ -149,7 +149,7 @@ def test_selftest_reports_structured_json() -> None:
     assert report["ok"] is True
     assert report["summary"]["fail"] == 0
     names = {check["name"] for check in report["checks"]}
-    for expected in ("acp_sdk", "stream_parser", "path_sandbox", "mock_tool_loop"):
+    for expected in ("acp_sdk", "stream_parser", "approval_policy", "mock_tool_loop"):
         assert expected in names
 
 
